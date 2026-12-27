@@ -272,7 +272,7 @@ fn tools(access: Access) -> Vec<Value> {
         ),
         tool(
             "set_transaction_category", "Changer la catégorie d'opérations",
-            "Classe des opérations précises. Par défaut comme l'IA : les opérations déjà classées par une étape prioritaire sont laissées telles quelles et listées dans `skipped`. Avec `user_decision`, seulement si l'utilisateur a choisi cette catégorie : définitif, et appliqué aux autres opérations du même marchand.",
+            "Classe des opérations précises. Par défaut comme l'IA : les opérations déjà classées par une étape prioritaire sont laissées telles quelles et listées dans `skipped`. Avec `user_decision`, seulement si l'utilisateur a choisi cette catégorie : définitif, et appliqué aux autres opérations du même marchand (seulement celles du même montant si le libellé ne nomme qu'un intermédiaire comme PayPal).",
             json!({
                 "ids": ids,
                 "category": { "type": ["string", "null"], "description": "Nom exact d'une catégorie ; null = retour au classement automatique (avec user_decision)." },

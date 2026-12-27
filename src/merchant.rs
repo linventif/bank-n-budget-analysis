@@ -50,6 +50,28 @@ pub fn is_card_payment(label: &str) -> bool {
     CARD_PREFIX.is_match(label.to_uppercase().trim())
 }
 
+/// Intermédiaires de paiement : seuls dans un libellé, ils ne disent pas chez qui l'achat a été fait.
+const INTERMEDIARIES: &[&str] = &["PAYPAL", "KLARNA", "ALMA", "ONEY", "SUMUP", "STRIPE"];
+/// Mots qui accompagnent un intermédiaire sans rien dire de l'achat.
+const FILLER: &[&str] = &[
+    "EUROPE", "SARL", "SA", "SCA", "ET", "CIE", "LTD", "BANK", "PRLV", "SEPA", "VIR", "VIREMENT", "INST", "INSTANT",
+    "TRANSFER", "PAIEMENT", "PAYMENT", "FROM", "CREDIT",
+];
+
+/// Clé qui ne nomme qu'un intermédiaire (« PAYPAL *PAIEMENT », « PRLV PAYPAL EUROPE S.A.R.L ») : elle réunit des
+/// achats sans rapport entre eux, contrairement à « PAYPAL *OVH ».
+pub fn is_generic(key: &str) -> bool {
+    let mut words = key.split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() > 1).peekable();
+    let mut intermediary = false;
+    words.peek().is_some()
+        && words.all(|w| {
+            let known = INTERMEDIARIES.contains(&w);
+            intermediary |= known;
+            known || FILLER.contains(&w)
+        })
+        && intermediary
+}
+
 /// « M JEAN DUPONT » et « Jean Dupont » → « JEAN DUPONT ».
 pub fn holder_name(account_name: &str) -> Option<String> {
     let up = format!("{} ", account_name.to_uppercase());
@@ -126,6 +148,22 @@ mod tests {
         );
         assert_eq!(key("VIR INST JEAN DUPONT--MARTIN AB1C23456D789012"), "VIR JEAN DUPONT--MARTIN");
         assert_eq!(key("F COTIS EUROCOMPTE JEUNE"), "F COTIS EUROCOMPTE JEUNE");
+    }
+
+    #[test]
+    fn generic() {
+        for k in [
+            "PAYPAL", "PAYPAL *PAYPAL", "PAYPAL *PAIEMENT", "PAYPAL *PAYPAL CREDIT", "PAYPAL EUROPE S.A.R.L. ET CIE S.C.A",
+            "PRLV PAYPAL (EUROPE) S.A R PAYPAL VIREMENT PAYPAL", "VIR PAYPAL INSTANT TRANSFER", "ALMA",
+        ] {
+            assert!(is_generic(k), "{k}");
+        }
+        for k in [
+            "PAYPAL *OVH", "PAYPAL LEBONCOIN", "AVENUE CH ALMA", "ALMA ARMURERIE LAVAUX", "TOULOUSE SUMUP *RUSH CAF",
+            "KLARNA* ETSY IRELAND", "TOULOUSE LIDL", "VIR INST", "VIREMENT", "",
+        ] {
+            assert!(!is_generic(k), "{k}");
+        }
     }
 
     #[test]

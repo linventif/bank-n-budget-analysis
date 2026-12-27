@@ -1,7 +1,8 @@
 //! Catégorisation, par ordre de priorité :
 //! 1. choix manuel (`user`) : jamais modifié automatiquement ;
 //! 2. règles (`rule`) : « le libellé contient … » ;
-//! 3. mémoire (`memory`) : même marchand qu'une opération classée à la main ;
+//! 3. mémoire (`memory`) : même marchand qu'une opération classée à la main (et même montant quand le libellé ne nomme
+//!    qu'un intermédiaire comme PayPal) ;
 //! 4. virements internes (`transfer`) : à son propre nom, paires débit/crédit entre ses comptes, coffres Revolut ;
 //! 5. IA (`ai`) pour le reste : modèle local, abonnement Claude, ou Claude par le connecteur MCP (`web::mcp`).
 
@@ -37,6 +38,11 @@ pub struct Stats {
 }
 
 const OPEN: &str = "(category_source IS NULL OR category_source = 'ai')";
+
+/// Écart entre deux échéances d'un même achat (156,73 € puis 156,74 €), en centimes.
+const INSTALMENT_ROUNDING: i64 = 2;
+/// Exemples donnés à l'IA.
+const EXAMPLES_MAX: usize = 40;
 
 static SAVINGS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(to|from|vers|depuis)\s+.*(savings|investment|invest|vault|coffre|épargne|epargne|pocket|livret|portfolio|robo|crypto|bourse|stocks)").unwrap()
@@ -100,8 +106,27 @@ pub fn apply_deterministic(conn: &mut Connection) -> Result<Stats> {
             "UPDATE transactions SET category_id = ?1, category_source = 'memory', category_confidence = 1
              WHERE merchant = ?2 AND (amount_cents < 0) = ?3 AND {OPEN}"
         ))?;
-        for (m, debit, cat) in &memory {
+        for (m, debit, cat) in memory.iter().filter(|(m, ..)| !merchant::is_generic(m)) {
             st.memory += upd.execute(params![cat, m, debit])?;
+        }
+
+        // « PAYPAL *PAIEMENT » réunit des achats sans rapport : seules les échéances du même montant (arrondi compris)
+        // suivent le choix manuel, le plus récent d'abord.
+        let choices: Vec<(String, i64, i64)> = tx
+            .prepare(
+                "SELECT merchant, amount_cents, category_id FROM transactions
+                 WHERE category_source = 'user' AND category_id IS NOT NULL AND merchant IS NOT NULL AND amount_cents <> 0
+                 ORDER BY day DESC, id DESC",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<_, _>>()?;
+        let mut upd = tx.prepare(&format!(
+            "UPDATE transactions SET category_id = ?1, category_source = 'memory', category_confidence = 1
+             WHERE merchant = ?2 AND amount_cents BETWEEN ?3 - {INSTALMENT_ROUNDING} AND ?3 + {INSTALMENT_ROUNDING}
+               AND (amount_cents < 0) = (?3 < 0) AND amount_cents <> 0 AND {OPEN}"
+        ))?;
+        for (m, amount, cat) in choices.iter().filter(|(m, ..)| merchant::is_generic(m)) {
+            st.memory += upd.execute(params![cat, m, amount])?;
         }
     }
 
@@ -353,9 +378,12 @@ async fn run_ai(state: &AppState, reclassify: bool) -> Result<String> {
             .prepare(
                 "SELECT t.merchant, c.name FROM transactions t JOIN categories c ON c.id = t.category_id
                  WHERE t.category_source IN ('user', 'rule') AND t.merchant IS NOT NULL
-                 GROUP BY t.merchant ORDER BY MAX(t.day) DESC LIMIT 40",
+                 GROUP BY t.merchant ORDER BY MAX(t.day) DESC",
             )?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            // « PAYPAL *PAIEMENT → Véhicule » ferait classer là tous les achats PayPal.
+            .filter(|e: &rusqlite::Result<(String, String)>| !e.as_ref().is_ok_and(|(m, _)| merchant::is_generic(m)))
+            .take(EXAMPLES_MAX)
             .collect::<Result<_, _>>()?;
         let groups = pending(&conn)?;
         (cats, examples, groups)
@@ -511,4 +539,37 @@ fn apply_answer(state: &AppState, p: &Prepared<'_>, a: &ai::Answer) -> Result<()
         prog.recent.truncate(RECENT_MAX);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn add(conn: &Connection, id: i64, label: &str, amount: i64, user_category: Option<i64>) {
+        conn.execute(
+            "INSERT INTO transactions (id, account_hash, fingerprint, status, booking_date, amount_cents, currency, label, raw, first_seen, category_id, category_source)
+             VALUES (?1, 'test', ?1, 'BOOK', '2026-12-01', ?2, 'EUR', ?3, '{}', '2026-12-01', ?4, IIF(?4 IS NULL, NULL, 'user'))",
+            params![id, amount, label, user_category],
+        )
+        .unwrap();
+    }
+
+    /// Un choix manuel sur un libellé PayPal générique ne vaut que pour les échéances du même achat.
+    #[test]
+    fn memory_of_generic_merchants() {
+        let mut conn = crate::db::open(std::path::Path::new(":memory:")).unwrap();
+        conn.execute("INSERT INTO accounts (hash, aspsp_name, currency, raw) VALUES ('test', 'Test', 'EUR', '{}')", []).unwrap();
+        let cat: i64 = conn.query_row("SELECT id FROM categories WHERE kind = 'expense' ORDER BY id LIMIT 1", [], |r| r.get(0)).unwrap();
+        add(&conn, 1, "Paypal *paiement 4x", -15673, Some(cat));
+        add(&conn, 2, "Paypal *paiement 4x", -15674, None);
+        add(&conn, 3, "Paypal *paiement 4x", -2812, None);
+        add(&conn, 4, "Paypal *paiement 4x", 15673, None);
+        add(&conn, 5, "Paypal *ovh", -2039, Some(cat));
+        add(&conn, 6, "Paypal *ovh", -622, None);
+        backfill_merchants(&conn).unwrap();
+        assert_eq!(apply_deterministic(&mut conn).unwrap().memory, 2);
+        let mut remembered = conn.prepare("SELECT id FROM transactions WHERE category_source = 'memory' ORDER BY id").unwrap();
+        let ids: Vec<i64> = remembered.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+        assert_eq!(ids, [2, 6]);
+    }
 }

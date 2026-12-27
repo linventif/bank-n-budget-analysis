@@ -157,7 +157,8 @@ Par ordre de priorité (une étape ne touche jamais ce qu'une étape plus priori
 
 1. **Manuel** — choix fait dans l'interface ; jamais modifié automatiquement.
 2. **Règles** — « le libellé contient … » → catégorie (le motif le plus long gagne).
-3. **Mémoire** — même marchand (libellé normalisé) qu'une opération classée à la main.
+3. **Mémoire** — même marchand (libellé normalisé) qu'une opération classée à la main. Si le libellé ne nomme qu'un
+   intermédiaire (« PAYPAL *PAIEMENT »), seules les opérations du même montant suivent.
 4. **Virements internes / épargne** — à son propre nom, paires débit/crédit entre ses comptes,
    poches et coffres Revolut.
 5. **IA** — vLLM (ou Ollama), sinon l'abonnement Claude s'il est activé : un appel par lot de marchands
