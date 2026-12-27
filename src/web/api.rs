@@ -253,6 +253,42 @@ struct CatAmount {
     prev_cents: i64,
     avg_cents: i64,
     budget_cents: Option<i64>,
+    /// Sous-catégories, déjà comptées dans les montants ci-dessus.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    children: Vec<CatAmount>,
+}
+
+impl CatAmount {
+    fn empty(category_id: Option<i64>) -> Self {
+        Self { category_id, amount_cents: 0, count: 0, prev_cents: 0, avg_cents: 0, budget_cents: None, children: vec![] }
+    }
+}
+
+/// Range chaque sous-catégorie sous sa catégorie principale : `add` ajoute ses montants au total et la garde en détail.
+fn nest<T>(rows: Vec<T>, parents: &HashMap<i64, i64>, id: fn(&T) -> Option<i64>, empty: impl Fn(i64) -> T, add: fn(&mut T, T)) -> Vec<T> {
+    let parent = |r: &T| id(r).and_then(|c| parents.get(&c).copied());
+    let (children, mut out): (Vec<T>, Vec<T>) = rows.into_iter().partition(|r| parent(r).is_some());
+    for c in children {
+        let Some(p) = parent(&c) else { continue };
+        let i = out.iter().position(|r| id(r) == Some(p)).unwrap_or_else(|| {
+            out.push(empty(p));
+            out.len() - 1
+        });
+        add(&mut out[i], c);
+    }
+    out
+}
+
+fn nest_amounts(rows: Vec<CatAmount>, parents: &HashMap<i64, i64>) -> Vec<CatAmount> {
+    let mut out = nest(rows, parents, |r| r.category_id, |id| CatAmount::empty(Some(id)), |p, c| {
+        p.amount_cents += c.amount_cents;
+        p.count += c.count;
+        p.prev_cents += c.prev_cents;
+        p.avg_cents += c.avg_cents;
+        p.children.push(c);
+    });
+    out.sort_by(|a, b| b.amount_cents.cmp(&a.amount_cents).then(b.avg_cents.cmp(&a.avg_cents)));
+    out
 }
 
 #[derive(Serialize)]
@@ -392,13 +428,14 @@ fn summarize(conn: &Connection, requested_month: Option<String>, t: chrono::Naiv
                 prev_cents: by_month.get(&fmt_ym(add_months(sel, -1))).copied().unwrap_or(0),
                 avg_cents: refs.iter().map(|m| by_month.get(&fmt_ym(*m)).copied().unwrap_or(0)).sum::<i64>() / n,
                 budget_cents: None,
+                children: vec![],
             })
             .collect();
         out.sort_by(|a, b| b.amount_cents.cmp(&a.amount_cents).then(b.avg_cents.cmp(&a.avg_cents)));
         Ok(out)
     };
     let mut by_category = by_kind("expense", -1)?;
-    let income_by_category = by_kind("income", 1)?.into_iter().filter(|c| c.amount_cents != 0).collect();
+    let income: Vec<CatAmount> = by_kind("income", 1)?.into_iter().filter(|c| c.amount_cents != 0).collect();
 
     // Budgets (y compris les catégories budgétées sans dépense ce mois-ci).
     let budgets: HashMap<i64, i64> = conn
@@ -410,17 +447,13 @@ fn summarize(conn: &Connection, requested_month: Option<String>, t: chrono::Naiv
     }
     for (id, b) in &budgets {
         if !by_category.iter().any(|c| c.category_id == Some(*id)) {
-            by_category.push(CatAmount {
-                category_id: Some(*id),
-                amount_cents: 0,
-                count: 0,
-                prev_cents: 0,
-                avg_cents: 0,
-                budget_cents: Some(*b),
-            });
+            by_category.push(CatAmount { budget_cents: Some(*b), ..CatAmount::empty(Some(*id)) });
         }
     }
     by_category.retain(|c| c.amount_cents != 0 || c.avg_cents != 0 || c.budget_cents.is_some());
+    let parents = db::category_parents(conn)?;
+    let by_category = nest_amounts(by_category, &parents);
+    let income_by_category = nest_amounts(income, &parents);
 
     // Dépenses cumulées jour par jour : mois choisi vs moyenne des mois de référence.
     let mut daily: HashMap<String, Vec<i64>> = HashMap::new();
@@ -519,6 +552,9 @@ struct TrendRow {
     values: Vec<i64>,
     total: i64,
     average: i64,
+    /// Sous-catégories, déjà comptées dans la ligne.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    children: Vec<TrendRow>,
 }
 
 pub(super) async fn trends(State(app): State<Arc<AppState>>, Query(q): Query<TrendQuery>) -> ApiResult<Value> {
@@ -556,10 +592,17 @@ pub(super) async fn trends(State(app): State<Arc<AppState>>, Query(q): Query<Tre
         .into_iter()
         .map(|(category_id, values)| {
             let total: i64 = values.iter().sum();
-            TrendRow { category_id, average: total / values.len().max(1) as i64, total, values }
+            TrendRow { category_id, average: total / values.len().max(1) as i64, total, values, children: vec![] }
         })
         .filter(|r| r.total != 0)
         .collect();
+    let empty = |id| TrendRow { category_id: Some(id), values: vec![0; labels.len()], total: 0, average: 0, children: vec![] };
+    out = nest(out, &db::category_parents(&conn)?, |r| r.category_id, empty, |p, c| {
+        p.values.iter_mut().zip(&c.values).for_each(|(a, b)| *a += b);
+        p.total += c.total;
+        p.average = p.total / p.values.len().max(1) as i64;
+        p.children.push(c);
+    });
     out.sort_by(|a, b| b.total.cmp(&a.total));
     Ok(Json(json!({ "months": labels, "rows": out, "expenses": expenses, "income": income })))
 }
@@ -675,8 +718,9 @@ pub(super) async fn transactions(State(app): State<Arc<AppState>>, Query(q): Que
         Some("none") => wh.push("l.category_id IS NULL".into()),
         Some(c) => {
             let id: i64 = c.parse().map_err(|_| ApiError::bad("catégorie invalide"))?;
-            wh.push("l.category_id = ?".into());
-            ps.push(Sql::Integer(id));
+            // Une catégorie principale montre aussi les opérations de ses sous-catégories.
+            wh.push("l.category_id IN (SELECT id FROM categories WHERE id = ? OR parent_id = ?)".into());
+            ps.extend([Sql::Integer(id), Sql::Integer(id)]);
         }
         None => {}
     }
@@ -700,7 +744,7 @@ pub(super) async fn transactions(State(app): State<Arc<AppState>>, Query(q): Que
                   AND CASE WHEN bl.kind IN ('income', 'salary') THEN l.amount_cents > 0 ELSE l.amount_cents < 0 END
                   AND CASE WHEN trim(COALESCE(bl.match, '')) <> ''
                            THEN instr(upper(l.label || ' ' || COALESCE(l.counterparty, '') || ' ' || COALESCE(l.merchant, '')), upper(bl.match)) > 0
-                           ELSE bl.category_id IS NOT NULL AND bl.category_id = l.category_id END)"
+                           ELSE bl.category_id IN (l.category_id, (SELECT parent_id FROM categories WHERE id = l.category_id)) END)"
                 .into(),
         );
     }
@@ -844,6 +888,8 @@ pub(super) struct Category {
     role: Option<String>,
     tx_count: i64,
     nature: Option<String>,
+    /// Catégorie principale (null = c'en est une).
+    parent_id: Option<i64>,
 }
 
 pub(super) async fn list_categories(State(app): State<Arc<AppState>>) -> ApiResult<Vec<Category>> {
@@ -851,8 +897,11 @@ pub(super) async fn list_categories(State(app): State<Arc<AppState>>) -> ApiResu
     let rows = conn
         .prepare(
             "SELECT c.id, c.name, c.icon, c.kind, c.description, c.budget_cents, c.position, c.role,
-                    (SELECT COUNT(*) FROM ledger l WHERE l.category_id = c.id), c.nature
-             FROM categories c ORDER BY CASE c.kind WHEN 'expense' THEN 0 WHEN 'income' THEN 1 ELSE 2 END, c.position, c.name",
+                    (SELECT COUNT(*) FROM ledger l WHERE l.category_id = c.id), c.nature, c.parent_id
+             FROM categories c LEFT JOIN categories p ON p.id = c.parent_id
+             -- Chaque catégorie principale, suivie de ses sous-catégories.
+             ORDER BY CASE c.kind WHEN 'expense' THEN 0 WHEN 'income' THEN 1 ELSE 2 END,
+                      COALESCE(p.position, c.position), COALESCE(p.name, c.name), p.id IS NOT NULL, c.position, c.name",
         )?
         .query_map([], |r| {
             Ok(Category {
@@ -866,6 +915,7 @@ pub(super) async fn list_categories(State(app): State<Arc<AppState>>) -> ApiResu
                 role: r.get(7)?,
                 tx_count: r.get(8)?,
                 nature: r.get(9)?,
+                parent_id: r.get(10)?,
             })
         })?
         .collect::<Result<_, _>>()?;
@@ -884,6 +934,30 @@ pub(super) struct CategoryInput {
     /// Absent = inchangé, null = non définie.
     #[serde(default, deserialize_with = "nullable_str")]
     nature: Option<Option<String>>,
+    /// Absent = inchangé, null = catégorie principale.
+    #[serde(default, deserialize_with = "nullable")]
+    parent_id: Option<Option<i64>>,
+}
+
+/// Un seul niveau de sous-catégories, du même type que la catégorie principale. `id` : None à la création.
+fn check_parent(conn: &Connection, id: Option<i64>, kind: &str, parent: Option<i64>) -> Result<(), ApiError> {
+    let children: Option<String> =
+        conn.query_row("SELECT kind FROM categories WHERE parent_id = ?1 LIMIT 1", [id], |r| r.get(0)).optional()?;
+    if children.as_deref().is_some_and(|k| k != kind) {
+        return Err(ApiError::bad("cette catégorie a des sous-catégories d'un autre type"));
+    }
+    let Some(parent) = parent else { return Ok(()) };
+    let (parent_kind, grandparent): (String, Option<i64>) = conn
+        .query_row("SELECT kind, parent_id FROM categories WHERE id = ?1", [parent], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?
+        .ok_or_else(|| ApiError::bad("catégorie principale inconnue"))?;
+    if id == Some(parent) || grandparent.is_some() || children.is_some() {
+        return Err(ApiError::bad("un seul niveau de sous-catégories est possible"));
+    }
+    if parent_kind != kind {
+        return Err(ApiError::bad("une sous-catégorie doit avoir le même type que sa catégorie principale"));
+    }
+    Ok(())
 }
 
 fn nullable_str<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<String>>, D::Error> {
@@ -923,10 +997,11 @@ pub(super) async fn create_category(State(app): State<Arc<AppState>>, Json(b): J
     let icon = b.icon.as_deref().unwrap_or("lucide:tag");
     validate_category(Some(name), Some(icon), Some(kind))?;
     let conn = app.db.lock().unwrap();
+    check_parent(&conn, None, kind, b.parent_id.flatten())?;
     let res = conn.execute(
-        "INSERT INTO categories (name, icon, kind, description, budget_cents, position)
-         VALUES (?1, ?2, ?3, ?4, ?5, (SELECT COALESCE(MAX(position), 0) + 1 FROM categories))",
-        params![name.trim(), icon, kind, b.description.as_deref().unwrap_or("").trim(), b.budget_cents.flatten()],
+        "INSERT INTO categories (name, icon, kind, description, budget_cents, position, parent_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, (SELECT COALESCE(MAX(position), 0) + 1 FROM categories), ?6)",
+        params![name.trim(), icon, kind, b.description.as_deref().unwrap_or("").trim(), b.budget_cents.flatten(), b.parent_id.flatten()],
     );
     match res {
         Ok(_) => Ok(Json(json!({ "id": conn.last_insert_rowid() }))),
@@ -950,6 +1025,11 @@ pub(super) async fn update_category(
     }
     let conn = app.db.lock().unwrap();
     ensure_category(&conn, id)?;
+    if b.kind.is_some() || b.parent_id.is_some() {
+        let (kind, parent): (String, Option<i64>) =
+            conn.query_row("SELECT kind, parent_id FROM categories WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        check_parent(&conn, Some(id), b.kind.as_deref().unwrap_or(&kind), b.parent_id.unwrap_or(parent))?;
+    }
     if let Some(n) = &b.nature {
         conn.execute("UPDATE categories SET nature = ?1 WHERE id = ?2", params![n, id])?;
     }
@@ -957,7 +1037,8 @@ pub(super) async fn update_category(
         "UPDATE categories SET
             name = COALESCE(?1, name), icon = COALESCE(?2, icon), kind = COALESCE(?3, kind),
             description = COALESCE(?4, description),
-            budget_cents = CASE WHEN ?5 THEN ?6 ELSE budget_cents END
+            budget_cents = CASE WHEN ?5 THEN ?6 ELSE budget_cents END,
+            parent_id = CASE WHEN ?8 THEN ?9 ELSE parent_id END
          WHERE id = ?7",
         params![
             b.name.as_deref().map(str::trim),
@@ -966,7 +1047,9 @@ pub(super) async fn update_category(
             b.description.as_deref().map(str::trim),
             b.budget_cents.is_some(),
             b.budget_cents.flatten().filter(|v| *v > 0),
-            id
+            id,
+            b.parent_id.is_some(),
+            b.parent_id.flatten()
         ],
     );
     match res {

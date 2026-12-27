@@ -165,6 +165,8 @@ export const store = createRoot(() => {
     categories,
     mutateCategories,
     categoryById,
+    /** Catégorie principale d'une catégorie (elle-même si c'en est une). */
+    rootCategory: (id: number) => categoryById().get(id)?.parent_id ?? id,
     status,
     refreshStatus: poll,
     toasts,

@@ -343,7 +343,10 @@ async fn run_ai(state: &AppState, reclassify: bool) -> Result<String> {
             )?;
         }
         let cats: Vec<Cat> = conn
-            .prepare("SELECT id, name, kind, description FROM categories ORDER BY position, id")?
+            .prepare(
+                "SELECT c.id, c.name, c.kind, CASE WHEN p.id IS NULL THEN '' ELSE 'sous-catégorie de « ' || p.name || ' », ' END || c.description
+                 FROM categories c LEFT JOIN categories p ON p.id = c.parent_id ORDER BY c.position, c.id",
+            )?
             .query_map([], |r| Ok(Cat { id: r.get(0)?, name: r.get(1)?, kind: r.get(2)?, description: r.get(3)? }))?
             .collect::<Result<_, _>>()?;
         let examples: Vec<(String, String)> = conn

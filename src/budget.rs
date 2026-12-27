@@ -664,6 +664,8 @@ struct Tx {
     amount: i64,
     kind: String,
     category: Option<i64>,
+    /// Catégorie principale, si `category` est une sous-catégorie.
+    parent: Option<i64>,
     text: String,
 }
 
@@ -695,7 +697,7 @@ fn resolve_period(periods: &[Period], calendar: &std::collections::BTreeMap<Stri
         .cloned()
 }
 
-/// Un poste « attrape » une opération : bon sens (dépense = débit), puis motif ou catégorie.
+/// Un poste « attrape » une opération : bon sens (dépense = débit), puis motif ou catégorie (sous-catégories comprises).
 fn line_matches(l: &Line, t: &Tx) -> bool {
     let debit = t.amount < 0;
     let sign_ok = match l.kind.as_str() {
@@ -707,7 +709,7 @@ fn line_matches(l: &Line, t: &Tx) -> bool {
     }
     match (&l.pattern, l.category_id) {
         (Some(p), _) if !p.trim().is_empty() => t.text.contains(&p.to_uppercase()),
-        (_, Some(c)) => t.category == Some(c),
+        (_, Some(c)) => t.category == Some(c) || t.parent == Some(c),
         _ => false,
     }
 }
@@ -732,6 +734,8 @@ pub fn tracking(conn: &Connection, budget_id: i64, month: Option<&str>, period_i
     let m = ym(&month).unwrap_or((today.year(), today.month()));
     let from = add_months(m, -3);
 
+    let parents = db::category_parents(conn)?;
+    let parent = |category: Option<i64>| category.and_then(|c| parents.get(&c).copied());
     let txs: Vec<Tx> = conn
         .prepare(
             "SELECT month, day, amount_cents, kind, category_id,
@@ -739,14 +743,18 @@ pub fn tracking(conn: &Connection, budget_id: i64, month: Option<&str>, period_i
              FROM ledger WHERE month BETWEEN ?1 AND ?2 ORDER BY day",
         )?
         .query_map(params![from, month], |r| {
-            Ok(Tx { month: r.get(0)?, day: r.get(1)?, amount: r.get(2)?, kind: r.get(3)?, category: r.get(4)?, text: r.get(5)? })
+            let category = r.get(4)?;
+            Ok(Tx { month: r.get(0)?, day: r.get(1)?, amount: r.get(2)?, kind: r.get(3)?, category, parent: parent(category), text: r.get(5)? })
         })?
         .collect::<Result<_, _>>()?;
 
-    // Ordre d'attribution : postes à motif (le plus long d'abord), puis postes par catégorie.
+    // Ordre d'attribution : postes à motif (le plus long d'abord), puis par sous-catégorie, puis par catégorie principale.
     let mut order: Vec<&Line> = b.lines.iter().filter(|l| l.pattern.as_deref().is_some_and(|p| !p.trim().is_empty())).collect();
     order.sort_by_key(|l| std::cmp::Reverse(l.pattern.as_deref().map_or(0, str::len)));
-    order.extend(b.lines.iter().filter(|l| l.pattern.as_deref().is_none_or(|p| p.trim().is_empty()) && l.category_id.is_some()));
+    let mut by_category: Vec<&Line> =
+        b.lines.iter().filter(|l| l.pattern.as_deref().is_none_or(|p| p.trim().is_empty()) && l.category_id.is_some()).collect();
+    by_category.sort_by_key(|l| parent(l.category_id).is_none());
+    order.extend(by_category);
 
     #[derive(Default)]
     struct Acc {
@@ -829,6 +837,7 @@ pub fn tracking(conn: &Connection, budget_id: i64, month: Option<&str>, period_i
                 amount: if r.kind == "expense" { -1 } else { 1 },
                 kind: r.kind.into(),
                 category: r.category_id,
+                parent: parent(r.category_id),
                 text: format!("{} {}", r.label, r.merchant).to_uppercase(),
             };
             !b.lines.iter().any(|l| line_matches(l, &probe))
@@ -884,7 +893,7 @@ mod tests {
         assert!(valid_month("2027-01") && !valid_month("2027-13") && !valid_month("2027-1"));
     }
     fn tx(amount: i64, cat: Option<i64>, text: &str) -> Tx {
-        Tx { month: "2026-11".into(), day: "2026-11-02".into(), amount, kind: "expense".into(), category: cat, text: text.into() }
+        Tx { month: "2026-11".into(), day: "2026-11-02".into(), amount, kind: "expense".into(), category: cat, parent: None, text: text.into() }
     }
 
     #[test]
@@ -898,6 +907,36 @@ mod tests {
         let food = line("expense", None, Some(1));
         assert!(line_matches(&food, &tx(-3037, Some(1), "LIDL")));
         assert!(!line_matches(&food, &tx(-3037, Some(2), "LIDL")));
+    }
+
+    #[test]
+    fn subcategory_line_wins_over_its_parent() {
+        let conn = db::open(std::path::Path::new(":memory:")).unwrap();
+        let id = |name: &str| -> i64 { conn.query_row("SELECT id FROM categories WHERE name = ?1", [name], |r| r.get(0)).unwrap() };
+        let (car, fuel) = (id("Véhicule"), id("Carburant & péages"));
+        conn.execute("UPDATE categories SET parent_id = ?1 WHERE id = ?2", [car, fuel]).unwrap();
+        conn.execute_batch(
+            "INSERT INTO accounts (hash, aspsp_name, currency, raw) VALUES ('c', 'B', 'EUR', '{}');
+             INSERT INTO budgets (id, name, is_active, created_at) VALUES (1, 'B', 1, '2026-01-01');",
+        )
+        .unwrap();
+        for (i, (cat, amount)) in [(car, -10000), (fuel, -2000)].into_iter().enumerate() {
+            conn.execute(
+                "INSERT INTO transactions (account_hash, fingerprint, status, booking_date, amount_cents, currency, label, raw, first_seen, category_id)
+                 VALUES ('c', ?1, 'BOOK', '2026-11-05', ?2, 'EUR', 'X', '{}', '2026-11-05', ?3)",
+                params![i as i64, amount, cat],
+            )
+            .unwrap();
+        }
+        let add = |line: i64, cat: i64| {
+            conn.execute("INSERT INTO budget_lines (id, budget_id, section, name, kind, category_id, position) VALUES (?1, 1, 'S', 'L', 'expense', ?2, ?1)", [line, cat])
+                .unwrap();
+        };
+        let actual = |line: i64| tracking(&conn, 1, Some("2026-11"), None).unwrap().lines.iter().find(|l| l.line_id == line).unwrap().actual_cents;
+        add(1, car);
+        assert_eq!(actual(1), Some(12000)); // le poste Véhicule comprend l'essence…
+        add(2, fuel);
+        assert_eq!((actual(1), actual(2)), (Some(10000), Some(2000))); // …sauf si elle a son propre poste
     }
 
     #[test]

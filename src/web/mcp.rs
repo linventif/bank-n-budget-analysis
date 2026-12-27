@@ -192,6 +192,7 @@ async fn endpoint(State(app): State<Arc<AppState>>, Extension(access): Extension
 fn tools(access: Access) -> Vec<Value> {
     let month = json!({ "type": "string", "pattern": "^\\d{4}-(0[1-9]|1[0-2])$", "description": "Mois, AAAA-MM." });
     let category = json!({ "type": "string", "description": "Nom exact d'une catégorie (voir list_categories)." });
+    let parent = json!({ "type": ["string", "null"], "description": "Catégorie principale où la ranger, du même type (un seul niveau) ; null = aucune." });
     let ids = json!({ "type": "array", "items": { "type": "integer" }, "minItems": 1, "maxItems": MAX_IDS, "description": "Identifiants (`id`) donnés par list_transactions." });
     let tool = |name: &str, title: &str, description: &str, properties: Value, required: &[&str], hints: Value| {
         json!({
@@ -211,7 +212,7 @@ fn tools(access: Access) -> Vec<Value> {
             "Opérations, les plus récentes d'abord, avec le nombre et les totaux de toute la sélection. `category_source` dit qui a choisi la catégorie.",
             json!({
                 "month": month,
-                "category": { "type": "string", "description": "Nom exact d'une catégorie, ou « aucune » pour les opérations sans catégorie." },
+                "category": { "type": "string", "description": "Nom exact d'une catégorie (ses sous-catégories sont comprises), ou « aucune » pour les opérations sans catégorie." },
                 "search": { "type": "string", "description": "Texte cherché dans le libellé, la contrepartie et le marchand." },
                 "kind": { "type": "string", "enum": ["expense", "income", "transfer"] },
                 "source": { "type": "string", "enum": ["review", "ai", "user", "rule", "memory", "transfer"], "description": "Origine du classement ; review = classements de l'IA à vérifier." },
@@ -238,7 +239,7 @@ fn tools(access: Access) -> Vec<Value> {
             "Budget actif pour un mois : prévu, réel et détecté par poste, dépenses hors budget, récurrents non budgétés.",
             json!({ "month": month }), &[], read.clone(),
         ),
-        tool("list_categories", "Catégories", "Catégories avec type, description, budget mensuel et nombre d'opérations.", json!({}), &[], read.clone()),
+        tool("list_categories", "Catégories", "Catégories avec type, description, budget mensuel, nombre d'opérations et catégorie principale (`parent`) pour les sous-catégories. Classe toujours dans la plus précise : ailleurs, les montants d'une catégorie comprennent déjà ses sous-catégories (`children`).", json!({}), &[], read.clone()),
         tool(
             "list_rules", "Règles",
             "Règles « le libellé contient … → catégorie » (le motif le plus long gagne), et règles suggérées d'après les opérations déjà classées.",
@@ -303,6 +304,7 @@ fn tools(access: Access) -> Vec<Value> {
                 "description": { "type": "string", "description": "Enseignes et exemples : sert au classement par l'IA." },
                 "icon": { "type": "string", "description": "Icône Iconify, par exemple lucide:shopping-cart." },
                 "monthly_budget": { "type": "number", "exclusiveMinimum": 0, "description": "Budget mensuel en euros (dépenses)." },
+                "parent": parent.clone(),
             }), &["name", "kind", "description"],
             json!({ "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false }),
         ),
@@ -316,6 +318,7 @@ fn tools(access: Access) -> Vec<Value> {
                 "icon": { "type": "string" },
                 "monthly_budget": { "type": ["number", "null"], "description": "En euros ; null = pas de budget." },
                 "nature": { "type": ["string", "null"], "enum": ["vital", "plaisir", null] },
+                "parent": parent,
             }), &["category"], write.clone(),
         ),
         tool(
@@ -390,6 +393,7 @@ impl Categories {
                     .map(|(k, v)| match k.strip_suffix("_cents") {
                         Some(stem) => (stem.to_string(), units(&v)),
                         None if k == "category_id" => ("category".to_string(), self.name(v.as_i64())),
+                        None if k == "parent_id" => ("parent".to_string(), self.name(v.as_i64())),
                         None => (k, self.present(v)),
                     })
                     .collect(),
@@ -480,11 +484,15 @@ async fn call(app: &Arc<AppState>, name: &str, args: Value) -> ToolResult {
             for key in ["expenses", "income"] {
                 t[key] = units(&t[key]);
             }
-            for row in t["rows"].as_array_mut().into_iter().flatten() {
-                for key in ["values", "total", "average"] {
-                    row[key] = units(&row[key]);
+            fn convert(rows: Option<&mut Value>) {
+                for row in rows.and_then(Value::as_array_mut).into_iter().flatten() {
+                    for key in ["values", "total", "average"] {
+                        row[key] = units(&row[key]);
+                    }
+                    convert(row.get_mut("children"));
                 }
             }
+            convert(t.get_mut("rows"));
             Ok(cats.present(t))
         }
         "recurring" => cats.json(&api::recurring(state()).await?.0),
@@ -638,6 +646,7 @@ async fn call(app: &Arc<AppState>, name: &str, args: Value) -> ToolResult {
                     (false, "category") => {}
                     (false, "new_name") => _ = body.insert("name".into(), v.clone()),
                     (_, "monthly_budget") => _ = body.insert("budget_cents".into(), to_cents(v)?),
+                    (_, "parent") => _ = body.insert("parent_id".into(), v.as_str().map(|p| cats.id(p)).transpose()?.into()),
                     (_, "description" | "icon") | (true, "name" | "kind") | (false, "nature") => _ = body.insert(k.clone(), v.clone()),
                     _ => return Err(ApiError::bad(format!("argument inconnu : {k}"))),
                 }
@@ -952,6 +961,30 @@ mod tests {
         tool(&app, "update_category", json!({ "category": "bière", "new_name": "Apéro", "monthly_budget": null })).await.unwrap();
         assert_eq!(budget(tool(&app, "list_categories", json!({})).await.unwrap()), Value::Null);
         assert!(tool(&app, "update_category", json!({ "category": "Apéro", "kind": "income" })).await.is_err());
+
+        // Sous-catégorie : comptée dans sa catégorie principale, un seul niveau.
+        let into = |c: &str, p: Value| json!({ "category": c, "parent": p });
+        tool(&app, "update_category", into("Carburant & péages", json!("Véhicule"))).await.unwrap();
+        for (c, p) in [("Véhicule", "Transports"), ("Sport", "Carburant & péages"), ("Sport", "Sport"), ("Sport", "Salaire")] {
+            assert!(tool(&app, "update_category", into(c, json!(p))).await.is_err(), "{c} dans {p}");
+        }
+        for (id, c) in [(4, "Carburant & péages"), (5, "Véhicule")] {
+            tool(&app, "set_transaction_category", json!({ "ids": [id], "category": c })).await.unwrap();
+        }
+        let list = tool(&app, "list_categories", json!({})).await.unwrap();
+        let i = list.as_array().unwrap().iter().position(|c| c["name"] == "Véhicule").unwrap();
+        assert_eq!((&list[i]["parent"], &list[i + 1]["name"], &list[i + 1]["parent"]), (&Value::Null, &json!("Carburant & péages"), &json!("Véhicule")));
+        assert_eq!(tool(&app, "list_transactions", json!({ "category": "Véhicule" })).await.unwrap()["total"], 2);
+        assert_eq!(tool(&app, "list_transactions", json!({ "category": "Carburant & péages" })).await.unwrap()["total"], 1);
+        let o = tool(&app, "overview", json!({ "month": "2026-12" })).await.unwrap();
+        let rows = o.pointer("/summary/by_category").or(o.pointer("/by_category")).unwrap().as_array().unwrap().clone();
+        let car = rows.iter().find(|c| c["category"] == "Véhicule").unwrap();
+        assert_eq!((&car["amount"], &car["children"][0]["category"], &car["children"][0]["amount"]), (&json!(48.0), &json!("Carburant & péages"), &json!(40.0)));
+        assert!(!rows.iter().any(|c| c["category"] == "Carburant & péages"));
+        let t = tool(&app, "trends", json!({})).await.unwrap();
+        let car = t["rows"].as_array().unwrap().iter().find(|c| c["category"] == "Véhicule").unwrap().clone();
+        assert_eq!((&car["total"], &car["children"][0]["total"]), (&json!(48.0), &json!(40.0)));
+        tool(&app, "update_category", into("Carburant & péages", Value::Null)).await.unwrap();
 
         tool(&app, "exclude_transactions", json!({ "ids": [4], "excluded": true })).await.unwrap();
         assert_eq!(tool(&app, "list_transactions", json!({ "only_excluded": true })).await.unwrap()["total"], 1);

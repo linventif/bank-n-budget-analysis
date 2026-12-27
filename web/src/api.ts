@@ -14,6 +14,8 @@ export interface Category {
   role: string | null;
   tx_count: number;
   nature: "vital" | "plaisir" | null;
+  /** Catégorie principale (null = c'en est une). */
+  parent_id: number | null;
 }
 
 export interface Account {
@@ -48,6 +50,8 @@ export interface CatAmount {
   prev_cents: number;
   avg_cents: number;
   budget_cents: number | null;
+  /** Sous-catégories, déjà comptées dans les montants ci-dessus. */
+  children?: CatAmount[];
 }
 
 export interface Summary {
@@ -70,9 +74,18 @@ export interface Summary {
   top_merchants: { merchant: string; name: string; amount_cents: number; count: number; category_id: number | null }[];
 }
 
+export interface TrendRow {
+  category_id: number | null;
+  values: number[];
+  total: number;
+  average: number;
+  /** Sous-catégories, déjà comptées dans la ligne. */
+  children?: TrendRow[];
+}
+
 export interface Trends {
   months: string[];
-  rows: { category_id: number | null; values: number[]; total: number; average: number }[];
+  rows: TrendRow[];
   expenses: number[];
   income: number[];
 }

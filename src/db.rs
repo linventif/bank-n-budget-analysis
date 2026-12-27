@@ -269,6 +269,9 @@ CREATE TABLE connectors (
     created_at   TEXT NOT NULL,
     last_used_at TEXT
 );
+"#, r#"
+-- Sous-catégories, sur un seul niveau : le total d'une catégorie comprend ses sous-catégories.
+ALTER TABLE categories ADD COLUMN parent_id INTEGER REFERENCES categories(id) ON DELETE SET NULL;
 "#];
 
 /// Catégories proposées au départ (toutes modifiables). Les descriptions guident l'IA.
@@ -315,6 +318,13 @@ fn seed_categories(tx: &rusqlite::Transaction) -> rusqlite::Result<()> {
     tx.execute("UPDATE categories SET role = 'internal' WHERE name = 'Virements internes'", [])?;
     tx.execute("UPDATE categories SET role = 'savings' WHERE name = 'Épargne & placements'", [])?;
     Ok(())
+}
+
+/// Sous-catégorie → catégorie principale.
+pub fn category_parents(conn: &Connection) -> rusqlite::Result<std::collections::HashMap<i64, i64>> {
+    conn.prepare("SELECT id, parent_id FROM categories WHERE parent_id IS NOT NULL")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect()
 }
 
 pub fn open(path: &Path) -> Result<Connection> {

@@ -135,7 +135,10 @@ export default function CalendarPage() {
   const [summary] = createResource(store.version, () => api.summary());
 
   const recOf = createMemo(() => recurringMatcher(recurring.latest?.items ?? []));
-  const catKey = (id: number | null) => (id == null ? "none" : String(id));
+  // Tout est regroupé par catégorie principale ; le détail par sous-catégorie reste dans la liste.
+  const ownKey = (id: number | null) => (id == null ? "none" : String(id));
+  const catKey = (id: number | null) => (id == null ? "none" : String(store.rootCategory(id)));
+  const catOk = (id: number | null) => !cats().size || cats().has(ownKey(id)) || cats().has(catKey(id));
   const minCents = () => {
     const v = Number((params.min ?? "").replace(",", "."));
     return Number.isFinite(v) && v > 0 ? Math.round(v * 100) : 0;
@@ -154,7 +157,7 @@ export default function CalendarPage() {
       (t) =>
         !t.excluded &&
         kindOk(t.kind) &&
-        (!cats().size || cats().has(catKey(t.category_id))) &&
+        catOk(t.category_id) &&
         (!params.account || t.account_id === params.account) &&
         (!q || `${t.label} ${t.merchant ?? ""} ${t.counterparty ?? ""}`.toLowerCase().includes(q)) &&
         Math.abs(t.amount_cents) >= minCents() &&
@@ -173,7 +176,7 @@ export default function CalendarPage() {
       .filter(
         (r) =>
           kindOk(r.kind) &&
-          (!cats().size || cats().has(catKey(r.category_id))) &&
+          catOk(r.category_id) &&
           (!q || `${r.name} ${r.merchant} ${r.label}`.toLowerCase().includes(q)) &&
           r.amount_cents >= minCents(),
       )
@@ -218,19 +221,31 @@ export default function CalendarPage() {
   const catObj = (k: string): Category | null => (k === "none" ? null : (store.categoryById().get(Number(k)) ?? null));
 
   const byCategory = createMemo((): BarRow[] => {
-    const acc = new Map<string, { v: number; n: number }>();
-    for (const t of filtered()) {
-      const k = catKey(t.category_id);
-      const a = acc.get(k) ?? { v: 0, n: 0 };
+    type Sums = Map<string, { v: number; n: number }>;
+    const main: Sums = new Map();
+    const subs = new Map<string, Sums>();
+    const add = (m: Sums, k: string, t: Tx) => {
+      const a = m.get(k) ?? { v: 0, n: 0 };
       a.v += kind() === "all" ? Math.abs(t.amount_cents) : value(t);
       a.n += 1;
-      acc.set(k, a);
+      m.set(k, a);
+    };
+    for (const t of filtered()) {
+      const [k, own] = [catKey(t.category_id), ownKey(t.category_id)];
+      add(main, k, t);
+      if (own === k) continue;
+      if (!subs.has(k)) subs.set(k, new Map());
+      add(subs.get(k)!, own, t);
     }
-    return [...acc]
-      .filter(([, a]) => a.v > 0)
-      .sort((a, b) => b[1].v - a[1].v)
-      .map(([k, a]) => ({ key: k, category: catObj(k), label: catLabel(k), value: a.v, count: a.n, onClick: () => toggleCat(k) }));
+    const bars = (m: Sums, child: boolean): BarRow[] =>
+      [...m]
+        .filter(([, a]) => a.v > 0)
+        .sort((a, b) => b[1].v - a[1].v)
+        .map(([k, a]) => ({ key: k, category: catObj(k), label: catLabel(k), value: a.v, count: a.n, child, onClick: () => toggleCat(k) }));
+    return bars(main, false).flatMap((r) => [r, ...bars(subs.get(r.key) ?? new Map(), true)]);
   });
+
+  const mainCategories = () => byCategory().filter((r) => !r.child);
 
   const toggleCat = (k: string) => {
     const s = new Set(cats());
@@ -482,7 +497,7 @@ export default function CalendarPage() {
             }>
             <Show
               when={view() === "grid"}
-              fallback={<CategoryMatrix month={month()} days={days()} order={byCategory().map((r) => r.key)} label={catLabel} category={catObj} selected={params.day} onSelect={(d) => setParams({ day: d })} />}
+              fallback={<CategoryMatrix month={month()} days={days()} order={mainCategories().map((r) => r.key)} label={catLabel} category={catObj} selected={params.day} onSelect={(d) => setParams({ day: d })} />}
             >
               <div class="px-2 pb-3 sm:px-4 sm:pb-4">
                 <div class="text-muted grid grid-cols-7 gap-1 pb-1 text-center text-[11px] font-medium">
@@ -533,7 +548,7 @@ export default function CalendarPage() {
             fallback={
               <Card title="Par catégorie" subtitle={`${periodLabel()} · clique pour filtrer`}>
                 <Show when={byCategory().length} fallback={<Empty icon="lucide:calendar-x" title="Rien sur cette période avec ces filtres" />}>
-                  <BarList rows={byCategory()} total={byCategory().reduce((a, r) => a + r.value, 0)} hint="Clique sur une catégorie pour filtrer le calendrier" />
+                  <BarList rows={byCategory()} total={mainCategories().reduce((a, r) => a + r.value, 0)} hint="Clique sur une catégorie pour filtrer le calendrier" />
                 </Show>
               </Card>
             }
@@ -786,7 +801,7 @@ function CategoryFilter(props: { selected: Set<string>; kind: Kind; onToggle: (k
         </label>
         <For each={list()}>
           {(c) => (
-            <label class="hover:bg-base-200 flex cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-sm">
+            <label class={`hover:bg-base-200 flex cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-sm ${c.parent_id != null ? "pl-7" : ""}`}>
               <input type="checkbox" class="checkbox checkbox-xs" checked={props.selected.has(String(c.id))} onChange={() => props.onToggle(String(c.id))} />
               <Ico icon={c.icon} class="text-ink-2 shrink-0" />
               <span class="truncate">{c.name}</span>

@@ -2,7 +2,7 @@ import { A, useNavigate, useSearchParams } from "@solidjs/router";
 import { createMemo, createResource, For, Match, Show, Switch } from "solid-js";
 import { api, type Budget, type CatAmount, type Portfolio, type Summary, type Tracking } from "../api";
 import { budgetMonthLabel } from "../budget";
-import { BarList } from "../components/charts/BarList";
+import { BarList, type BarRow } from "../components/charts/BarList";
 import { Donut } from "../components/charts/Donut";
 import { CumulativeLine } from "../components/charts/CumulativeLine";
 import { MonthlyColumns } from "../components/charts/MonthlyColumns";
@@ -321,9 +321,10 @@ function CategoryBars(props: { rows: CatAmount[]; total: number; onOpen: (id: nu
     // Au-delà de 9 lignes, la queue est regroupée.
     const head = spent.slice(0, 9);
     const tail = spent.slice(9);
-    const out = head.map((r) => {
+    const bar = (r: CatAmount, child = false): BarRow => {
       const cat = r.category_id != null ? store.categoryById().get(r.category_id) ?? null : null;
       return {
+        child,
         key: String(r.category_id),
         category: cat,
         label: cat?.name ?? "Non classé",
@@ -332,7 +333,8 @@ function CategoryBars(props: { rows: CatAmount[]; total: number; onOpen: (id: nu
         count: r.count,
         onClick: () => props.onOpen(r.category_id),
       };
-    });
+    };
+    const out = head.flatMap((r) => [bar(r), ...(r.children ?? []).filter((c) => c.amount_cents > 0).map((c) => bar(c, true))]);
     if (tail.length) {
       out.push({
         key: "other",
@@ -470,9 +472,16 @@ function SpendingCard(props: { s: Summary; budget: Budget | null; tracking: Trac
   // --- Vital / plaisir : nature des catégories ---
   const natures = createMemo(() => {
     const groups = { vital: [] as CatAmount[], plaisir: [] as CatAmount[], autre: [] as CatAmount[] };
+    const natureOf = (c: CatAmount) => (c.category_id != null ? store.categoryById().get(c.category_id)?.nature : null) ?? "autre";
     for (const c of spent()) {
-      const n = c.category_id != null ? store.categoryById().get(c.category_id)?.nature : null;
-      groups[n === "vital" ? "vital" : n === "plaisir" ? "plaisir" : "autre"].push(c);
+      // Une sous-catégorie d'une autre nature que sa catégorie principale compte à part.
+      const apart = (c.children ?? []).filter((s) => natureOf(s) !== natureOf(c) && s.amount_cents > 0);
+      const own = {
+        ...c,
+        amount_cents: c.amount_cents - apart.reduce((a, s) => a + s.amount_cents, 0),
+        avg_cents: c.avg_cents - apart.reduce((a, s) => a + s.avg_cents, 0),
+      };
+      for (const x of [own, ...apart]) if (x.amount_cents > 0) groups[natureOf(x)].push(x);
     }
     const sum = (xs: CatAmount[]) => xs.reduce((a, c) => a + c.amount_cents, 0);
     const avg = (xs: CatAmount[]) => xs.reduce((a, c) => a + c.avg_cents, 0);

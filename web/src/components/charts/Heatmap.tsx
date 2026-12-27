@@ -3,7 +3,7 @@ import type { Category } from "../../api";
 import { money, money0, monthLong, monthShortYear } from "../../format";
 import { CategoryIcon } from "../ui";
 
-export type HeatRow = { key: string; category: Category | null; label: string; values: number[]; average: number; total: number };
+export type HeatRow = { key: string; category: Category | null; label: string; values: number[]; average: number; total: number; /** Sous-catégorie de la ligne principale qui précède. */ child?: boolean };
 
 /**
  * Catégories × mois. Une seule teinte : plus c'est foncé, plus la dépense est forte.
@@ -52,7 +52,7 @@ export function Heatmap(props: { months: string[]; rows: HeatRow[]; onCell?: (ro
               {(r) => (
                 <tr>
                   <th scope="row" class="bg-base-100 sticky left-0 z-[1] pr-2 text-left font-normal">
-                    <span class="flex items-center gap-2">
+                    <span class={`flex items-center gap-2 ${r.child ? "pl-5" : ""}`}>
                       <CategoryIcon category={r.category} size="sm" />
                       <span class="max-w-36 truncate text-sm">{r.label}</span>
                     </span>

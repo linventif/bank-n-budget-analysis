@@ -119,7 +119,7 @@ export default function Transactions() {
         <select class="select select-sm w-auto" value={params.category ?? ""} onChange={(e) => setParams({ category: e.currentTarget.value || undefined })} aria-label="Catégorie">
           <option value="">Toutes catégories</option>
           <option value="none">Non classé</option>
-          <For each={store.categories()}>{(c) => <option value={String(c.id)}>{c.name}</option>}</For>
+          <For each={store.categories()}>{(c) => <option value={String(c.id)}>{c.parent_id != null ? `\u2003${c.name}` : c.name}</option>}</For>
         </select>
         <Show when={(accounts.latest?.length ?? 0) > 1}>
           <select class="select select-sm w-auto" value={params.account ?? ""} onChange={(e) => setParams({ account: e.currentTarget.value || undefined })} aria-label="Compte">

@@ -1,6 +1,6 @@
 import { useNavigate } from "@solidjs/router";
 import { createMemo, createResource, createSignal, For, Show } from "solid-js";
-import { api } from "../api";
+import { api, type TrendRow } from "../api";
 import { Heatmap, type HeatRow } from "../components/charts/Heatmap";
 import { MonthlyColumns } from "../components/charts/MonthlyColumns";
 import { Card, Empty, Ico, Spinner } from "../components/ui";
@@ -8,6 +8,11 @@ import { money0, percent } from "../format";
 import { errorText, store } from "../store";
 
 const RANGES = [6, 12, 24] as const;
+
+function heatRow(r: TrendRow): HeatRow {
+  const cat = r.category_id != null ? store.categoryById().get(r.category_id) ?? null : null;
+  return { key: String(r.category_id), category: cat, label: cat?.name ?? "Non classé", values: r.values, average: r.average, total: r.total };
+}
 
 export default function Trends() {
   const [range, setRange] = createSignal<number>(12);
@@ -19,10 +24,7 @@ export default function Trends() {
   const t = () => trends.latest;
 
   const rows = createMemo<HeatRow[]>(() =>
-    (t()?.rows ?? []).map((r) => {
-      const cat = r.category_id != null ? store.categoryById().get(r.category_id) ?? null : null;
-      return { key: String(r.category_id), category: cat, label: cat?.name ?? "Non classé", values: r.values, average: r.average, total: r.total };
-    }),
+    (t()?.rows ?? []).flatMap((r) => [heatRow(r), ...(r.children ?? []).map((c) => ({ ...heatRow(c), child: true }))]),
   );
   const monthly = createMemo(() =>
     (t()?.months ?? []).map((m, i) => ({ month: m, expenses_cents: t()!.expenses[i], income_cents: t()!.income[i] })),

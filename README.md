@@ -167,6 +167,10 @@ Par ordre de priorité (une étape ne touche jamais ce qu'une étape plus priori
 Les descriptions des catégories sont envoyées au modèle : les enrichir (enseignes, exemples)
 améliore le classement.
 
+Une catégorie peut être rangée dans une autre du même type (un seul niveau, page Catégories), par exemple
+« Carburant & péages » dans « Véhicule ». Le total d'une catégorie comprend toujours ses sous-catégories. Dans le
+budget, un poste lié à une sous-catégorie passe avant celui de sa catégorie principale : rien n'est compté deux fois.
+
 « Tout reclasser » refait tout ce que l'IA a décidé, y compris les classements faits par Claude depuis une
 conversation. Les choix manuels et les règles ne bougent pas.
 
