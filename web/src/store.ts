@@ -90,7 +90,11 @@ export const store = createRoot(() => {
   const apply = () => {
     const t = theme();
     const dark = t === "dark" || (t === "system" && media.matches);
-    document.documentElement.setAttribute("data-theme", dark ? "bks-dark" : "bks");
+    const root = document.documentElement;
+    root.setAttribute("data-theme", dark ? "bks-dark" : "bks");
+    // Barre système du téléphone : même couleur que l'en-tête.
+    const bar = getComputedStyle(root).getPropertyValue("--color-base-100").trim();
+    document.querySelector('meta[name="theme-color"]')?.setAttribute("content", bar);
   };
   media.addEventListener("change", apply);
   const setTheme = (t: Theme) => {

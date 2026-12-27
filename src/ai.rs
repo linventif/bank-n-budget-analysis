@@ -1,9 +1,11 @@
-//! Classification par un petit modèle de langage local. Deux fournisseurs :
+//! Classification par un modèle de langage. D'abord un petit modèle local :
 //! - `openai` : toute API compatible OpenAI (vLLM, llama.cpp server…), ex. http://127.0.0.1:8000/v1 ;
 //! - `ollama` : http://127.0.0.1:11434.
 //!
-//! Rien ne sort de la machine : seuls les libellés sont envoyés au serveur local.
+//! Avec lui, rien ne sort de la machine. S'il est absent ou éteint, et seulement si `[ai.claude]` est activé,
+//! l'abonnement Claude du propriétaire prend le relais (voir `claude`) : les libellés partent alors chez Anthropic.
 
+use crate::claude;
 use crate::config::Ai as AiConfig;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -40,10 +42,22 @@ impl Provider {
     }
 }
 
-pub struct Client {
+/// Serveur local.
+pub struct Local {
     http: reqwest::Client,
     cfg: AiConfig,
     provider: Provider,
+}
+
+pub struct Client {
+    local: Option<Local>,
+    claude: Option<claude::Cli>,
+}
+
+/// Modèle retenu pour une classification.
+pub enum Backend<'a> {
+    Local(&'a Local),
+    Claude(&'a claude::Cli),
 }
 
 /// Une catégorie proposée au modèle.
@@ -83,6 +97,14 @@ pub struct Health {
     pub model_installed: bool,
     pub model: String,
     pub models: Vec<String>,
+    /// Que faire quand le modèle n'est pas utilisable.
+    pub hint: Option<String>,
+}
+
+impl Health {
+    pub fn ready(&self) -> bool {
+        self.reachable && self.model_installed
+    }
 }
 
 const SYSTEM: &str = "Tu classes les opérations bancaires d'un particulier français. \
@@ -97,26 +119,148 @@ jamais un. Si rien ne permet de trancher, choisis la catégorie « Autre… » a
 une confiance basse. La confiance va de 0 (pur hasard) à 1 (certain).";
 
 impl Client {
-    pub fn new(cfg: AiConfig) -> Result<Self> {
+    /// `None` si ni le serveur local ni Claude ne sont activés.
+    pub fn new(cfg: AiConfig) -> Result<Option<Self>> {
+        let claude = cfg.claude.enabled.then(|| claude::Cli::new(cfg.claude.clone()));
+        let local = if cfg.enabled { Some(Local::new(cfg)?) } else { None };
+        Ok((local.is_some() || claude.is_some()).then_some(Self { local, claude }))
+    }
+
+    /// Le serveur local s'il est prêt, sinon Claude. Sans modèle prêt : l'état de chacun, pour l'expliquer.
+    async fn select(&self) -> (Option<Backend<'_>>, Vec<Health>) {
+        let mut states = Vec::new();
+        if let Some(l) = &self.local {
+            let h = l.health().await;
+            let ready = h.ready();
+            states.push(h);
+            if ready {
+                return (Some(Backend::Local(l)), states);
+            }
+        }
+        if let Some(c) = &self.claude {
+            let h = c.health().await;
+            let ready = h.ready();
+            states.push(h);
+            if ready {
+                return (Some(Backend::Claude(c)), states);
+            }
+        }
+        (None, states)
+    }
+
+    /// État du modèle qui servirait maintenant (à défaut, du dernier recours activé).
+    pub async fn health(&self) -> Option<Health> {
+        self.select().await.1.pop()
+    }
+
+    pub async fn backend(&self) -> Result<Backend<'_>> {
+        let (backend, states) = self.select().await;
+        backend.with_context(|| {
+            let why: Vec<String> = states.into_iter().map(|h| h.hint.unwrap_or_else(|| format!("{} indisponible", h.model))).collect();
+            format!("aucun modèle disponible : {}", why.join(" ; "))
+        })
+    }
+}
+
+impl Backend<'_> {
+    pub fn model(&self) -> String {
+        match self {
+            Self::Local(l) => l.cfg.model.clone(),
+            Self::Claude(c) => c.label(),
+        }
+    }
+
+    pub fn batch_size(&self) -> usize {
+        match self {
+            Self::Local(l) => l.cfg.batch_size.max(1),
+            Self::Claude(c) => c.batch_size(),
+        }
+    }
+
+    /// Lots envoyés en parallèle (vLLM regroupe les requêtes simultanées).
+    pub fn concurrency(&self) -> usize {
+        match self {
+            Self::Local(l) => l.cfg.concurrency.clamp(1, 16),
+            Self::Claude(c) => c.concurrency(),
+        }
+    }
+
+    /// Classe un lot d'opérations. `examples` : (libellé, catégorie) validés par l'utilisateur.
+    /// `on_item` est appelé pour chaque réponse dès qu'elle est connue (au fil de l'eau avec vLLM).
+    pub async fn classify(
+        &self,
+        choices: &[Choice<'_>],
+        examples: &[(String, String)],
+        items: &[Item],
+        direction: &str,
+        on_item: &(dyn Fn(&Answer) + Sync),
+    ) -> Result<()> {
+        let (prompt, schema) = request(choices, examples, items, direction)?;
+        match self {
+            Self::Local(l) => l.classify(&prompt, &schema, items.len(), on_item).await,
+            Self::Claude(c) => {
+                let out: Out = serde_json::from_value(c.ask(SYSTEM, &prompt, &schema).await?).context("réponse de Claude inattendue")?;
+                out.resultats.iter().for_each(on_item);
+                Ok(())
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct Out {
+    resultats: Vec<Answer>,
+}
+
+/// Message et schéma de réponse d'un lot : communs à tous les modèles.
+fn request(choices: &[Choice<'_>], examples: &[(String, String)], items: &[Item], direction: &str) -> Result<(String, Value)> {
+    let names: Vec<&str> = choices.iter().map(|c| c.name).collect();
+    let mut prompt = String::from("Catégories possibles :\n");
+    for c in choices {
+        prompt += &format!("- {} : {}\n", c.name, c.description);
+    }
+    if !examples.is_empty() {
+        prompt += "\nExemples déjà classés par l'utilisateur :\n";
+        for (label, cat) in examples {
+            prompt += &format!("- « {label} » → {cat}\n");
+        }
+    }
+    prompt += &format!(
+        "\nOpérations à classer ({direction}) :\n{}\n\nRéponds avec une entrée par opération, dans le champ « resultats ».",
+        serde_json::to_string_pretty(items)?
+    );
+    // La sortie est contrainte par le schéma : une catégorie hors liste est impossible.
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "resultats": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "i": { "type": "integer" },
+                        "categorie": { "type": "string", "enum": names },
+                        "confiance": { "type": "number" }
+                    },
+                    "required": ["i", "categorie", "confiance"],
+                    "additionalProperties": false
+                }
+            }
+        },
+        "required": ["resultats"],
+        "additionalProperties": false
+    });
+    Ok((prompt, schema))
+}
+
+impl Local {
+    fn new(cfg: AiConfig) -> Result<Self> {
         let provider = Provider::parse(&cfg.provider)?;
         let http = reqwest::Client::builder().timeout(Duration::from_secs(cfg.timeout_secs)).build()?;
         Ok(Self { http, cfg, provider })
     }
 
-    pub fn model(&self) -> &str {
-        &self.cfg.model
-    }
-
-    pub fn batch_size(&self) -> usize {
-        self.cfg.batch_size.max(1)
-    }
-
-    /// Lots envoyés en parallèle (vLLM regroupe les requêtes simultanées).
-    pub fn concurrency(&self) -> usize {
-        self.cfg.concurrency.clamp(1, 16)
-    }
-
-    pub fn setup_hint(&self) -> String {
+    fn setup_hint(&self) -> String {
         match self.provider {
             Provider::OpenAi => "lance ./scripts/vllm.sh start".into(),
             Provider::Ollama => format!("ollama pull {}", self.cfg.model),
@@ -130,7 +274,7 @@ impl Client {
         }
     }
 
-    pub async fn health(&self) -> Health {
+    async fn health(&self) -> Health {
         let models: Result<Vec<String>> = async {
             match self.provider {
                 Provider::OpenAi => {
@@ -179,67 +323,25 @@ impl Client {
             model_installed: false,
             model: wanted.clone(),
             models: vec![],
+            hint: Some(format!("le serveur IA local ({}) ne répond pas ({})", self.cfg.url, self.setup_hint())),
         };
         match models {
-            Ok(models) => Health {
-                reachable: true,
-                model_installed: models
-                    .iter()
-                    .any(|m| m == &wanted || m.strip_suffix(":latest") == Some(wanted.as_str())),
-                models,
-                ..base
-            },
+            Ok(models) => {
+                let model_installed = models.iter().any(|m| m == &wanted || m.strip_suffix(":latest") == Some(wanted.as_str()));
+                Health {
+                    reachable: true,
+                    model_installed,
+                    models,
+                    hint: (!model_installed)
+                        .then(|| format!("le modèle {wanted} n'est pas servi par {} ({})", self.cfg.url, self.setup_hint())),
+                    ..base
+                }
+            }
             Err(_) => base,
         }
     }
 
-    /// Classe un lot d'opérations. `examples` : (libellé, catégorie) validés par l'utilisateur.
-    /// `on_item` est appelé pour chaque réponse dès qu'elle est connue (au fil de l'eau avec vLLM).
-    pub async fn classify(
-        &self,
-        choices: &[Choice<'_>],
-        examples: &[(String, String)],
-        items: &[Item],
-        direction: &str,
-        on_item: &(dyn Fn(&Answer) + Sync),
-    ) -> Result<Vec<Answer>> {
-        let names: Vec<&str> = choices.iter().map(|c| c.name).collect();
-        let mut prompt = String::from("Catégories possibles :\n");
-        for c in choices {
-            prompt += &format!("- {} : {}\n", c.name, c.description);
-        }
-        if !examples.is_empty() {
-            prompt += "\nExemples déjà classés par l'utilisateur :\n";
-            for (label, cat) in examples {
-                prompt += &format!("- « {label} » → {cat}\n");
-            }
-        }
-        prompt += &format!(
-            "\nOpérations à classer ({direction}) :\n{}\n\nRéponds avec une entrée par opération, dans le champ « resultats ».",
-            serde_json::to_string_pretty(items)?
-        );
-
-        // La sortie est contrainte côté serveur : une catégorie hors liste est impossible.
-        let schema = json!({
-            "type": "object",
-            "properties": {
-                "resultats": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "i": { "type": "integer" },
-                            "categorie": { "type": "string", "enum": names },
-                            "confiance": { "type": "number" }
-                        },
-                        "required": ["i", "categorie", "confiance"],
-                        "additionalProperties": false
-                    }
-                }
-            },
-            "required": ["resultats"],
-            "additionalProperties": false
-        });
+    async fn classify(&self, prompt: &str, schema: &Value, n_items: usize, on_item: &(dyn Fn(&Answer) + Sync)) -> Result<()> {
         let messages = json!([
             { "role": "system", "content": SYSTEM },
             { "role": "user", "content": prompt }
@@ -247,21 +349,17 @@ impl Client {
 
         let mut reported = std::collections::HashSet::new();
         let content = match self.provider {
-            Provider::OpenAi => self.chat_openai_stream(&messages, &schema, items.len(), on_item, &mut reported).await?,
-            Provider::Ollama => self.chat_ollama(&messages, &schema).await?,
+            Provider::OpenAi => self.chat_openai_stream(&messages, schema, n_items, on_item, &mut reported).await?,
+            Provider::Ollama => self.chat_ollama(&messages, schema).await?,
         };
 
-        #[derive(Deserialize)]
-        struct Out {
-            resultats: Vec<Answer>,
-        }
         let out: Out = serde_json::from_str(content.trim())
             .with_context(|| format!("réponse du modèle illisible : {}", content.chars().take(300).collect::<String>()))?;
         // Réponses pas encore signalées (Ollama, ou format inattendu pendant le flux).
         for a in out.resultats.iter().filter(|a| !reported.contains(&a.i)) {
             on_item(a);
         }
-        Ok(out.resultats)
+        Ok(())
     }
 
     /// Requête en flux (SSE) : chaque objet {"i":…,"categorie":…,"confiance":…} complet est

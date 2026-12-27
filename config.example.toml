@@ -28,6 +28,17 @@ public_url = "https://bks.example.com"
 # batch_size  = 12                           # marchands par requête
 # concurrency = 2                            # requêtes simultanées
 
+# Relais par ton abonnement Claude quand le modèle local est désactivé ou ne répond pas.
+# Désactivé par défaut : les libellés, contreparties et montants moyens sont alors envoyés à Anthropic.
+# Demande Claude Code, connecté une fois sur cette machine : ~/.local/bin/claude auth login
+# [ai.claude]
+# enabled     = true
+# command     = "~/.local/bin/claude"
+# model       = "opus"                       # ou "sonnet", "haiku"
+# effort      = "low"                        # low, medium, high, xhigh, max
+# batch_size  = 40                           # marchands par requête
+# concurrency = 1                            # requêtes simultanées
+
 # Bourse (page Bourse) : clés gratuites.
 # [market]
 # fred_key         = "…"   # https://fredaccount.stlouisfed.org/apikeys (S&P 500 et autres indices)

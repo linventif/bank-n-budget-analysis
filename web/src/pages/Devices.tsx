@@ -1,5 +1,5 @@
 import { createResource, createSignal, For, onCleanup, Show } from "solid-js";
-import { api } from "../api";
+import { api, type Connectors as ConnectorsData } from "../api";
 import { Card, Empty, Ico, IconButton, Spinner } from "../components/ui";
 import { relative } from "../format";
 import { errorText, store } from "../store";
@@ -97,6 +97,8 @@ export default function Devices() {
               </ul>
             </Show>
           </Card>
+
+          <ClaudeConnectors />
         </div>
 
         <Card title="Ajouter un appareil" subtitle="Lien à usage unique, valable 10 minutes" class="self-start">
@@ -136,6 +138,145 @@ export default function Devices() {
         </Card>
       </div>
     </div>
+  );
+}
+
+/** Accès de Claude à bks (MCP) : un jeton par connecteur, montré une seule fois. */
+function ClaudeConnectors() {
+  const [data, { refetch }] = createResource(() => api.connectors());
+  const [name, setName] = createSignal("");
+  const [write, setWrite] = createSignal(true);
+  const [token, setToken] = createSignal<string | null>(null);
+  const [busy, setBusy] = createSignal(false);
+
+  const create = async (e: SubmitEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    try {
+      setToken((await api.createConnector(name(), write())).token);
+      setName("");
+      refetch();
+    } catch (err) {
+      store.toast(errorText(err), "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+  const remove = async (id: number, label: string) => {
+    try {
+      await api.deleteConnector(id);
+      store.toast(`« ${label} » révoqué`, "success");
+      setToken(null);
+      refetch();
+    } catch (err) {
+      store.toast(errorText(err), "error");
+    }
+  };
+
+  return (
+    <Card title="Connecteurs Claude" subtitle="Laisse Claude consulter bks et trier tes opérations depuis ses conversations">
+      <div class="flex flex-col gap-4">
+        <Show when={data.latest?.items.length}>
+          <ul class="divide-base-200 divide-y">
+            <For each={data.latest!.items}>{(c) => <ConnectorRow c={c} onDelete={() => remove(c.id, c.name)} />}</For>
+          </ul>
+        </Show>
+
+        <Show
+          when={token()}
+          fallback={
+            <Show when={data.latest?.url}>
+              <form class="flex flex-wrap items-center gap-3" onSubmit={create}>
+                <input
+                  class="input input-sm min-w-40 flex-1"
+                  placeholder="Nom (ex. claude.ai)"
+                  aria-label="Nom du connecteur"
+                  maxLength={60}
+                  value={name()}
+                  onInput={(e) => setName(e.currentTarget.value)}
+                />
+                <label class="flex items-center gap-2 text-sm" title="Classer, créer des règles et des catégories, exclure des opérations, lancer une synchro">
+                  <input type="checkbox" class="checkbox checkbox-sm" checked={write()} onChange={(e) => setWrite(e.currentTarget.checked)} />
+                  Autoriser les modifications
+                </label>
+                <button class="btn btn-sm btn-primary" disabled={busy()}>
+                  <Ico icon="lucide:plug" /> Créer un connecteur
+                </button>
+              </form>
+            </Show>
+          }
+        >
+          <div class="bg-base-200 rounded-box flex flex-col gap-3 p-4 text-sm">
+            <p class="font-medium">Copie le jeton maintenant : il ne sera plus affiché.</p>
+            <CopyLine label="Adresse" value={data.latest?.url ?? ""} />
+            <CopyLine label="Jeton" value={token()!} />
+            <ol class="text-ink-2 list-decimal space-y-1 pl-5">
+              <li>
+                Sur{" "}
+                <a class="link" href="https://claude.ai/customize/connectors" target="_blank" rel="noreferrer">
+                  claude.ai › Connecteurs
+                </a>
+                , choisis «&nbsp;Add custom connector&nbsp;» et colle l'adresse.
+              </li>
+              <li>
+                Méthode de connexion «&nbsp;API key&nbsp;» : colle le jeton, envoyé en «&nbsp;Authorization: Bearer&nbsp;». Si le formulaire ne propose que des
+                en-têtes («&nbsp;Request headers&nbsp;»), mets <code class="text-xs">Bearer</code>, une espace, puis le jeton dans <code class="text-xs">authorization</code>.
+              </li>
+            </ol>
+            <button class="btn btn-sm self-start" onClick={() => setToken(null)}>
+              C'est fait
+            </button>
+          </div>
+        </Show>
+
+        <p class="text-muted text-xs">
+          Ce que Claude consulte (soldes, libellés, montants) est envoyé à Anthropic. Un connecteur ne donne accès ni aux passkeys, ni aux connexions
+          bancaires. Claude Code sur cette machine n'a pas besoin de jeton :{" "}
+          <code class="break-all">claude mcp add --transport http bks {data.latest?.local_url}</code>
+        </p>
+      </div>
+    </Card>
+  );
+}
+
+function CopyLine(props: { label: string; value: string }) {
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(props.value);
+      store.toast(`${props.label} : copié`, "success");
+    } catch {
+      store.toast("Copie impossible : sélectionne le texte à la main", "error");
+    }
+  };
+  return (
+    <div class="flex items-center gap-2">
+      <span class="text-muted w-16 shrink-0">{props.label}</span>
+      <code class="bg-base-100 min-w-0 flex-1 rounded px-2 py-1 text-xs break-all">{props.value}</code>
+      <IconButton icon="lucide:copy" label={`Copier : ${props.label}`} onClick={copy} />
+    </div>
+  );
+}
+
+function ConnectorRow(props: { c: ConnectorsData["items"][number]; onDelete: () => void }) {
+  const [confirm, setConfirm] = createSignal(false);
+  return (
+    <li class="flex items-center gap-3 py-2.5">
+      <span class="bg-base-200 inline-flex size-9 items-center justify-center rounded-xl">
+        <Ico icon="lucide:plug" />
+      </span>
+      <div class="min-w-0 flex-1">
+        <div class="truncate text-sm font-medium">{props.c.name}</div>
+        <div class="text-muted text-xs">
+          {props.c.can_write ? "consultation et modifications" : "consultation seule"} · créé {relative(props.c.created_at)} ·{" "}
+          {props.c.last_used_at ? `utilisé ${relative(props.c.last_used_at)}` : "jamais utilisé"}
+        </div>
+      </div>
+      <Show when={confirm()} fallback={<IconButton icon="lucide:trash-2" label="Révoquer" class="text-muted" onClick={() => setConfirm(true)} />}>
+        <button class="btn btn-error btn-xs" onClick={props.onDelete} onBlur={() => setConfirm(false)}>
+          Révoquer
+        </button>
+      </Show>
+    </li>
   );
 }
 

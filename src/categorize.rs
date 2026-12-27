@@ -3,7 +3,7 @@
 //! 2. règles (`rule`) : « le libellé contient … » ;
 //! 3. mémoire (`memory`) : même marchand qu'une opération classée à la main ;
 //! 4. virements internes (`transfer`) : à son propre nom, paires débit/crédit entre ses comptes, coffres Revolut ;
-//! 5. IA locale (`ai`) pour le reste.
+//! 5. IA (`ai`) pour le reste : modèle local, abonnement Claude, ou Claude par le connecteur MCP (`web::mcp`).
 
 use crate::{AppState, ai, merchant};
 use anyhow::{Result, bail};
@@ -248,7 +248,6 @@ pub fn spawn_ai(state: Arc<AppState>, reclassify: bool) {
         *state.ai_progress.lock().unwrap() = AiProgress {
             running: true,
             started_at: Some(crate::db::now()),
-            model: state.ai.as_ref().map(|a| a.model().to_string()),
             ..Default::default()
         };
         let result = run_ai(&state, reclassify).await;
@@ -265,14 +264,62 @@ pub fn spawn_ai(state: Arc<AppState>, reclassify: bool) {
     });
 }
 
-struct Group {
-    merchant: String,
-    debit: bool,
-    count: usize,
-    label: String,
-    counterparty: Option<String>,
-    avg_cents: f64,
-    code: Option<String>,
+/// Un marchand et toutes ses opérations de même sens encore sans catégorie.
+pub struct Group {
+    pub merchant: String,
+    pub debit: bool,
+    pub count: usize,
+    pub label: String,
+    pub counterparty: Option<String>,
+    pub avg_cents: f64,
+    pub code: Option<String>,
+    pub last_day: Option<String>,
+}
+
+/// Marchands à classer, les plus fréquents d'abord.
+pub fn pending(conn: &Connection) -> Result<Vec<Group>> {
+    Ok(conn
+        .prepare(
+            "SELECT merchant, amount_cents < 0, COUNT(*), MAX(label), MAX(counterparty), AVG(amount_cents),
+                    MAX(json_extract(raw, '$.bank_transaction_code.code')), MAX(day)
+             FROM transactions
+             WHERE category_id IS NULL AND amount_cents <> 0 AND merchant IS NOT NULL
+             GROUP BY merchant, amount_cents < 0
+             ORDER BY COUNT(*) DESC, merchant",
+        )?
+        .query_map([], |r| {
+            Ok(Group {
+                merchant: r.get(0)?,
+                debit: r.get(1)?,
+                count: r.get::<_, i64>(2)? as usize,
+                label: r.get(3)?,
+                counterparty: r.get(4)?,
+                avg_cents: r.get(5)?,
+                code: r.get(6)?,
+                last_day: r.get(7)?,
+            })
+        })?
+        .collect::<Result<_, _>>()?)
+}
+
+/// Classe un marchand comme le ferait l'IA : les choix manuels, règles et virements détectés ne bougent pas,
+/// un classement précédent de l'IA est remplacé. Renvoie le nombre d'opérations modifiées.
+pub fn assign_merchant(conn: &Connection, merchant: &str, debit: bool, category: i64, confidence: f64) -> Result<usize> {
+    Ok(conn.execute(
+        &format!(
+            "UPDATE transactions SET category_id = ?1, category_source = 'ai', category_confidence = ?2
+             WHERE merchant = ?3 AND (amount_cents < 0) = ?4 AND amount_cents <> 0 AND {OPEN}"
+        ),
+        params![category, confidence, merchant, debit],
+    )?)
+}
+
+/// Pareil pour une seule opération. `false` si elle est déjà classée par une étape prioritaire (ou inconnue).
+pub fn assign_transaction(conn: &Connection, id: i64, category: i64, confidence: f64) -> Result<bool> {
+    Ok(conn.execute(
+        &format!("UPDATE transactions SET category_id = ?1, category_source = 'ai', category_confidence = ?2 WHERE id = ?3 AND {OPEN}"),
+        params![category, confidence, id],
+    )? > 0)
 }
 
 struct Cat {
@@ -284,13 +331,7 @@ struct Cat {
 
 async fn run_ai(state: &AppState, reclassify: bool) -> Result<String> {
     let Some(client) = state.ai.as_ref() else { bail!("IA désactivée") };
-    let health = client.health().await;
-    if !health.reachable {
-        bail!("le serveur IA ({}) ne répond pas : {}", health.url, client.setup_hint());
-    }
-    if !health.model_installed {
-        bail!("le modèle {} n'est pas servi par {} ({})", client.model(), health.url, client.setup_hint());
-    }
+    let model = &client.backend().await?;
 
     let (cats, examples, groups) = {
         let conn = state.db.lock().unwrap();
@@ -313,27 +354,7 @@ async fn run_ai(state: &AppState, reclassify: bool) -> Result<String> {
             )?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<Result<_, _>>()?;
-        let groups: Vec<Group> = conn
-            .prepare(
-                "SELECT merchant, amount_cents < 0, COUNT(*), MAX(label), MAX(counterparty), AVG(amount_cents),
-                        MAX(json_extract(raw, '$.bank_transaction_code.code'))
-                 FROM transactions
-                 WHERE category_id IS NULL AND amount_cents <> 0 AND merchant IS NOT NULL
-                 GROUP BY merchant, amount_cents < 0
-                 ORDER BY COUNT(*) DESC",
-            )?
-            .query_map([], |r| {
-                Ok(Group {
-                    merchant: r.get(0)?,
-                    debit: r.get(1)?,
-                    count: r.get::<_, i64>(2)? as usize,
-                    label: r.get(3)?,
-                    counterparty: r.get(4)?,
-                    avg_cents: r.get(5)?,
-                    code: r.get(6)?,
-                })
-            })?
-            .collect::<Result<_, _>>()?;
+        let groups = pending(&conn)?;
         (cats, examples, groups)
     };
     if groups.is_empty() {
@@ -344,14 +365,15 @@ async fn run_ai(state: &AppState, reclassify: bool) -> Result<String> {
         .into_iter()
         .flat_map(|debit| {
             let g: Vec<&Group> = groups.iter().filter(|g| g.debit == debit).collect();
-            g.chunks(client.batch_size()).map(|c| (debit, c.to_vec())).collect::<Vec<_>>()
+            g.chunks(model.batch_size()).map(|c| (debit, c.to_vec())).collect::<Vec<_>>()
         })
         .collect();
     {
         let mut p = state.ai_progress.lock().unwrap();
         p.total = groups.len();
         p.batches_total = batches.len();
-        p.message = Some(format!("{} marchands à classer avec {}", groups.len(), client.model()));
+        p.model = Some(model.model());
+        p.message = Some(format!("{} marchands à classer avec {}", groups.len(), model.model()));
     }
 
     // Préparation des requêtes (prompt par lot), puis envoi avec `concurrency` lots en vol.
@@ -380,10 +402,11 @@ async fn run_ai(state: &AppState, reclassify: bool) -> Result<String> {
 
     let mut queue = prepared.iter().enumerate();
     let mut in_flight = futures::stream::FuturesUnordered::new();
-    for (i, p) in queue.by_ref().take(client.concurrency()) {
-        in_flight.push(classify_batch(state, client, &examples, p, i));
+    for (i, p) in queue.by_ref().take(model.concurrency()) {
+        in_flight.push(classify_batch(state, model, &examples, p, i));
     }
     let mut cancelled = false;
+    let mut last_error = None;
     loop {
         // Vérifie la demande d'arrêt toutes les 500 ms sans attendre la fin d'un lot
         // (`FuturesUnordered::next` peut être abandonné sans perte).
@@ -399,7 +422,7 @@ async fn run_ai(state: &AppState, reclassify: bool) -> Result<String> {
         };
         let Some((idx, reported, result)) = next else { break };
         if let Some((i, q)) = queue.next() {
-            in_flight.push(classify_batch(state, client, &examples, q, i));
+            in_flight.push(classify_batch(state, model, &examples, q, i));
         }
         let p = &prepared[idx];
         let mut prog = state.ai_progress.lock().unwrap();
@@ -409,6 +432,7 @@ async fn run_ai(state: &AppState, reclassify: bool) -> Result<String> {
         if let Err(e) = result {
             prog.failures += 1;
             tracing::warn!("lot IA en échec : {e:#}");
+            last_error = Some(format!("{e:#}"));
         }
     }
     // Abandon des requêtes encore en vol : la connexion est fermée, le serveur les annule.
@@ -422,8 +446,8 @@ async fn run_ai(state: &AppState, reclassify: bool) -> Result<String> {
     }
 
     let mut msg = format!("IA : {classified} marchand(s) classé(s) sur {}", groups.len());
-    if failures > 0 {
-        msg += &format!(" ({failures} lot(s) en échec, voir les logs)");
+    if let Some(e) = last_error {
+        msg += &format!(" ({failures} lot(s) en échec : {e})");
     }
     Ok(msg)
 }
@@ -437,7 +461,7 @@ struct Prepared<'a> {
 
 async fn classify_batch(
     state: &AppState,
-    client: &ai::Client,
+    model: &ai::Backend<'_>,
     examples: &[(String, String)],
     p: &Prepared<'_>,
     idx: usize,
@@ -453,9 +477,9 @@ async fn classify_batch(
         }
         reported.fetch_add(1, Ordering::SeqCst);
     };
-    let r = client.classify(&choices, examples, &p.items, direction, &apply).await;
+    let r = model.classify(&choices, examples, &p.items, direction, &apply).await;
     tracing::info!("lot IA de {} marchands en {:.1}s", p.batch.len(), started.elapsed().as_secs_f32());
-    (idx, reported.load(Ordering::SeqCst), r.map(|_| ()))
+    (idx, reported.load(Ordering::SeqCst), r)
 }
 
 /// Enregistre une réponse du modèle et met à jour l'avancement visible dans l'interface.

@@ -152,7 +152,7 @@ pub async fn require_session(State(app): State<Arc<AppState>>, req: Request, nex
     }
 }
 
-/// Côté public : hôte attendu uniquement, et Origin obligatoire et identique pour toute écriture.
+/// Côté public : hôte attendu uniquement, et Origin obligatoire et identique pour toute écriture (hors connecteur).
 pub async fn public_guard(State(app): State<Arc<AppState>>, req: Request, next: Next) -> Response {
     let public = &app.cfg.server.public_url;
     let expected_host = public.split_once("://").map_or(public.as_str(), |(_, h)| h);
@@ -161,8 +161,11 @@ pub async fn public_guard(State(app): State<Arc<AppState>>, req: Request, next: 
         return (StatusCode::MISDIRECTED_REQUEST, "Hôte inattendu").into_response();
     }
     if req.method() != Method::GET && req.method() != Method::HEAD {
-        let origin = req.headers().get(header::ORIGIN).and_then(|h| h.to_str().ok()).unwrap_or("");
-        if !origin.eq_ignore_ascii_case(public) {
+        let origin = req.headers().get(header::ORIGIN).and_then(|h| h.to_str().ok());
+        // Le connecteur est appelé de serveur à serveur, sans Origin ; son jeton n'est jamais envoyé tout seul
+        // par un navigateur, contrairement au cookie de session.
+        let connector = req.uri().path() == super::mcp::PATH && origin.is_none_or(|o| super::mcp::CLAUDE_ORIGINS.contains(&o));
+        if !connector && !origin.is_some_and(|o| o.eq_ignore_ascii_case(public)) {
             return (StatusCode::FORBIDDEN, "Origine non autorisée").into_response();
         }
     }
@@ -171,7 +174,7 @@ pub async fn public_guard(State(app): State<Arc<AppState>>, req: Request, next: 
 
 /// En-têtes de sécurité communs (et pas de cache pour l'API).
 pub async fn security_headers(req: Request, next: Next) -> Response {
-    let is_api = req.uri().path().starts_with("/api/");
+    let is_api = req.uri().path().starts_with("/api/") || req.uri().path() == super::mcp::PATH;
     let mut res = next.run(req).await;
     let h = res.headers_mut();
     let set = |h: &mut HeaderMap, k: &'static str, v: &'static str| {

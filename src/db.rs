@@ -259,6 +259,16 @@ CREATE TABLE recurring_manual (
 -- Poste actif seulement sur une plage de mois (AAAA-MM, bornes incluses) : aide qui commence en janvier…
 ALTER TABLE budget_lines ADD COLUMN from_month TEXT;
 ALTER TABLE budget_lines ADD COLUMN until_month TEXT;
+"#, r#"
+-- Connecteurs Claude (MCP) : un jeton par connecteur, seul son hachage est stocké.
+CREATE TABLE connectors (
+    id           INTEGER PRIMARY KEY,
+    name         TEXT NOT NULL,
+    token_hash   TEXT NOT NULL UNIQUE,    -- SHA-256 du jeton
+    can_write    INTEGER NOT NULL,        -- 0 = consultation seule
+    created_at   TEXT NOT NULL,
+    last_used_at TEXT
+);
 "#];
 
 /// Catégories proposées au départ (toutes modifiables). Les descriptions guident l'IA.

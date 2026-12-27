@@ -107,9 +107,7 @@ pub fn spawn(state: Arc<AppState>) {
         }
         *state.last_sync_message.lock().unwrap() = Some(msg);
         state.syncing.store(false, Ordering::SeqCst);
-        if state.cfg.ai.enabled {
-            crate::categorize::spawn_ai(state.clone(), false);
-        }
+        crate::categorize::spawn_ai(state.clone(), false);
     });
 }
 

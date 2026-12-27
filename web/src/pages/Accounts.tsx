@@ -151,6 +151,9 @@ function AiPanel() {
   const ai = () => store.status()?.ai;
   const health = () => ai()?.health;
   const p = () => ai()?.progress;
+  const claude = () => health()?.provider === "claude";
+  /** Aucune IA dans config.toml. */
+  const off = () => ai()?.enabled === false;
   const run = async (reclassify: boolean) => {
     try {
       const r = await api.classify(reclassify);
@@ -169,30 +172,67 @@ function AiPanel() {
     <Card
       title={
         <span class="flex items-center gap-2">
-          <Ico icon="lucide:sparkles" /> Classification par IA locale
+          <Ico icon="lucide:sparkles" /> Classification par IA
         </span>
       }
-      subtitle={`Un petit modèle tourne sur ta machine (${health()?.provider === "ollama" ? "Ollama" : "vLLM"}) : aucun libellé ne quitte l'ordinateur`}
+      subtitle={
+        !health()
+          ? "Pour les opérations que tes règles et la mémoire ne classent pas"
+          : claude()
+            ? "Avec ton abonnement Claude : libellés, contreparties et montants moyens sont envoyés à Anthropic"
+            : `Un petit modèle tourne sur ta machine (${health()?.provider === "ollama" ? "Ollama" : "vLLM"}) : aucun libellé ne quitte l'ordinateur`
+      }
     >
       <div class="flex flex-col gap-4">
         <div class="flex items-center gap-3 text-sm">
           <span
-            class={`inline-flex size-2.5 rounded-full ${health()?.model_installed ? "bg-success" : health()?.reachable ? "bg-warning" : "bg-error"}`}
+            class={`inline-flex size-2.5 rounded-full ${!health() ? "bg-base-300" : health()!.model_installed ? "bg-success" : health()!.reachable ? "bg-warning" : "bg-error"}`}
           />
           <span>
-            <Show when={health()?.reachable} fallback={`Le serveur IA ne répond pas (${health()?.url ?? "?"})`}>
+            <Show
+              when={health()?.reachable}
+              fallback={off() ? "Désactivée (config.toml)" : !health() ? "Vérification…" : claude() ? "Claude Code n'est pas installé" : `Le serveur IA ne répond pas (${health()!.url})`}
+            >
               <Show
                 when={health()?.model_installed}
-                fallback={`Serveur actif, mais il sert ${health()?.models.join(", ") || "aucun modèle"} au lieu de ${health()?.model}`}
+                fallback={claude() ? "Claude Code est installé, mais pas connecté" : `Serveur actif, mais il sert ${health()?.models.join(", ") || "aucun modèle"} au lieu de ${health()?.model}`}
               >
                 Prêt · <span class="font-medium">{health()?.model}</span>
-                <span class="text-muted"> via {health()?.provider === "ollama" ? "Ollama" : "vLLM"}</span>
+                <span class="text-muted"> via {claude() ? "ton abonnement" : health()?.provider === "ollama" ? "Ollama" : "vLLM"}</span>
               </Show>
             </Show>
           </span>
         </div>
 
-        <Show when={!health()?.model_installed}>
+        <Show when={off() || (claude() && !health()!.model_installed)}>
+          <div class="bg-base-200 rounded-box p-4 text-sm">
+            <p class="mb-2 font-medium">Pour l'activer :</p>
+            <Show
+              when={claude()}
+              fallback={
+                <p class="text-ink-2">
+                  Dans <code class="text-xs">config.toml</code> : <code class="text-xs">[ai] enabled = true</code> pour un modèle local,{" "}
+                  <code class="text-xs">[ai.claude] enabled = true</code> pour ton abonnement Claude.
+                </p>
+              }
+            >
+              <ol class="text-ink-2 list-decimal space-y-1 pl-5">
+                <Show when={!health()?.reachable}>
+                  <li>
+                    Installer Claude Code : <code class="text-xs">curl -fsSL https://claude.ai/install.sh | bash</code>
+                  </li>
+                </Show>
+                <li>
+                  Se connecter : <code class="text-xs">{health()?.url} auth login</code>
+                </li>
+              </ol>
+              <p class="text-muted mt-1 text-xs">
+                À lancer sur la machine de bks (dans le conteneur Proxmox : <code>bksctl claude-login</code>). bks ne voit jamais tes identifiants.
+              </p>
+            </Show>
+          </div>
+        </Show>
+        <Show when={health() && !health()!.model_installed && !claude() && !off()}>
           <div class="bg-base-200 rounded-box p-4 text-sm">
             <p class="mb-2 font-medium">Pour l'activer :</p>
             <Show

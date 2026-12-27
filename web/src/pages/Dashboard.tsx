@@ -206,7 +206,7 @@ function ReviewBanner() {
   const classify = async () => {
     try {
       const r = await api.classify(false);
-      store.toast(r.ai_started ? "Classification lancée avec l'IA locale" : "Règles appliquées", "success");
+      store.toast(r.ai_started ? "Classification lancée avec l'IA" : "Règles appliquées", "success");
       store.bump();
       store.refreshStatus();
     } catch (e) {
@@ -236,7 +236,7 @@ function ReviewBanner() {
         </Show>
         <Show when={(counts()?.uncategorized ?? 0) > 0}>
           <Show when={!ai()?.progress.running}>
-            <button class="btn btn-sm btn-primary" onClick={classify} disabled={!ai()?.health?.model_installed} title={ai()?.health?.model_installed ? "" : "Démarre le serveur IA (voir Comptes & IA)"}>
+            <button class="btn btn-sm btn-primary" onClick={classify} disabled={!ai()?.health?.model_installed} title={ai()?.health?.model_installed ? "" : "Aucune IA disponible (voir Comptes & IA)"}>
               <Ico icon="lucide:sparkles" /> Classer avec l'IA
             </button>
           </Show>

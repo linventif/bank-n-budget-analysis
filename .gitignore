@@ -1,4 +1,5 @@
 /target
+/build/
 
 # Secrets et données bancaires : jamais dans git
 /config.toml

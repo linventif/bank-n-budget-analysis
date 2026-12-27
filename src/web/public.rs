@@ -1,10 +1,11 @@
 //! Routes exposées sur Internet via le tunnel Cloudflare.
 //! Pages publiques (conditions, confidentialité, retour bancaire) ; si `public_dashboard`,
-//! le tableau de bord et l'API, ces derniers derrière une session ouverte par passkey.
+//! le tableau de bord et l'API, derrière une session ouverte par passkey, et le connecteur Claude (/mcp),
+//! derrière un jeton créé depuis l'interface locale.
 
 use super::html::{esc, page};
-use super::{AppError, HandlerResult, auth_api};
-use crate::{AppState, db, sync};
+use super::{AppError, HandlerResult, auth_api, mcp};
+use crate::{AppState, auth, db, sync};
 use axum::{Router, middleware};
 use axum::extract::{Query, State};
 use axum::http::{StatusCode, header};
@@ -27,7 +28,7 @@ pub fn router(state: Arc<AppState>) -> Router {
             .nest("/auth", auth_api::public_router())
             .merge(data)
             .fallback(super::api::api_not_found);
-        let app = base.nest("/api", api);
+        let app = base.nest("/api", api).merge(mcp::public_router(&state));
         super::local::with_spa(app, &state)
     } else {
         base.route("/", get(home))
@@ -77,6 +78,13 @@ async fn terms(State(state): State<Arc<AppState>>) -> Html<String> {
 }
 
 async fn privacy(State(state): State<Arc<AppState>>) -> Html<String> {
+    let connectors = auth::connectors(&state.db.lock().unwrap()).is_ok_and(|c| !c.is_empty());
+    let claude = if state.cfg.ai.claude.enabled || connectors {
+        " Exception choisie par le propriétaire : des libellés, contreparties, montants et soldes peuvent être \
+         transmis à Anthropic (Claude), avec son propre compte, pour classer et analyser ses opérations."
+    } else {
+        ""
+    };
     let body = format!(
         "<h1>Politique de confidentialité</h1>\
          <p class=\"muted\">Dernière mise à jour : 11 novembre 2026</p>\
@@ -94,7 +102,7 @@ async fn privacy(State(state): State<Arc<AppState>>) -> Html<String> {
          <h2>Stockage et partage</h2>\
          <p>Les données sont stockées localement, sur la machine du propriétaire. Elles ne sont ni vendues, \
          ni partagées, ni transmises à des tiers autres qu'Enable Banking et la banque concernée, \
-         strictement pour le fonctionnement du service.</p>\
+         strictement pour le fonctionnement du service.{claude}</p>\
          <h2>Cookies et traçage</h2><p>Aucun cookie, aucun outil de mesure d'audience.</p>\
          <h2>Durée et droits</h2>\
          <p>Les données sont conservées tant que le propriétaire utilise l'application. Le consentement d'accès \

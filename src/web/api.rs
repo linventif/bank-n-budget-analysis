@@ -61,6 +61,9 @@ impl ApiError {
     pub(crate) fn bad(msg: impl Into<String>) -> Self {
         Self { status: StatusCode::BAD_REQUEST, message: msg.into() }
     }
+    pub(super) fn message(&self) -> &str {
+        &self.message
+    }
     pub(crate) fn not_found(msg: impl Into<String>) -> Self {
         Self { status: StatusCode::NOT_FOUND, message: msg.into() }
     }
@@ -84,9 +87,9 @@ pub(crate) type ApiResult<T> = Result<Json<T>, ApiError>;
 
 // ---------- Mois ----------
 
-type Ym = (i32, u32);
+pub(super) type Ym = (i32, u32);
 
-fn ym(s: &str) -> Option<Ym> {
+pub(super) fn ym(s: &str) -> Option<Ym> {
     let (y, m) = s.get(..7)?.split_once('-')?;
     let (y, m) = (y.parse().ok()?, m.parse().ok()?);
     (1..=12).contains(&m).then_some((y, m))
@@ -118,17 +121,10 @@ fn mask_iban(iban: &str) -> String {
 
 async fn status(State(app): State<Arc<AppState>>) -> ApiResult<Value> {
     let health = match app.ai.as_ref() {
-        Some(ai) => Some(ai.health().await),
+        Some(ai) => ai.health().await,
         None => None,
     };
     let conn = app.db.lock().unwrap();
-    let (transactions, uncategorized, to_review): (i64, i64, i64) = conn.query_row(
-        "SELECT COUNT(*), COUNT(*) FILTER (WHERE category_id IS NULL),
-                COUNT(*) FILTER (WHERE category_source = 'ai' AND category_confidence < 0.6)
-         FROM ledger",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-    )?;
     Ok(Json(json!({
         "syncing": app.syncing.load(Ordering::SeqCst),
         "last_sync_message": app.last_sync_message.lock().unwrap().clone(),
@@ -138,8 +134,19 @@ async fn status(State(app): State<Arc<AppState>>) -> ApiResult<Value> {
             "health": health,
             "progress": app.ai_progress.lock().unwrap().clone(),
         },
-        "counts": { "transactions": transactions, "uncategorized": uncategorized, "to_review": to_review },
+        "counts": counts(&conn)?,
     })))
+}
+
+/// Opérations suivies, sans catégorie, et classements de l'IA à vérifier.
+pub(super) fn counts(conn: &Connection) -> rusqlite::Result<Value> {
+    conn.query_row(
+        "SELECT COUNT(*), COUNT(*) FILTER (WHERE category_id IS NULL),
+                COUNT(*) FILTER (WHERE category_source = 'ai' AND category_confidence < 0.6)
+         FROM ledger",
+        [],
+        |r| Ok(json!({ "transactions": r.get::<_, i64>(0)?, "uncategorized": r.get::<_, i64>(1)?, "to_review": r.get::<_, i64>(2)? })),
+    )
 }
 
 // ---------- Comptes ----------
@@ -153,7 +160,7 @@ const PENDING_SQL: &str = "CASE WHEN a.balance_type IN ('CLBD', 'ITBD', 'OPBD') 
     ELSE 0 END";
 
 #[derive(Serialize)]
-struct Account {
+pub(super) struct Account {
     id: String,
     bank: String,
     name: Option<String>,
@@ -176,7 +183,7 @@ struct Account {
     cash_account_type: Option<String>,
 }
 
-async fn accounts(State(app): State<Arc<AppState>>) -> ApiResult<Vec<Account>> {
+pub(super) async fn accounts(State(app): State<Arc<AppState>>) -> ApiResult<Vec<Account>> {
     let conn = app.db.lock().unwrap();
     let now = db::now();
     let rows = conn
@@ -221,7 +228,7 @@ async fn accounts(State(app): State<Arc<AppState>>) -> ApiResult<Vec<Account>> {
 // ---------- Résumé mensuel ----------
 
 #[derive(Deserialize)]
-struct MonthQuery {
+pub(super) struct MonthQuery {
     month: Option<String>,
 }
 
@@ -258,7 +265,7 @@ struct MerchantSpend {
 }
 
 #[derive(Serialize, Default)]
-struct Summary {
+pub(super) struct Summary {
     month: Option<String>,
     months: Vec<String>,
     is_current_month: bool,
@@ -302,7 +309,7 @@ fn first_full_month(conn: &Connection) -> rusqlite::Result<Option<Ym>> {
     }))
 }
 
-async fn summary(State(app): State<Arc<AppState>>, Query(q): Query<MonthQuery>) -> ApiResult<Summary> {
+pub(super) async fn summary(State(app): State<Arc<AppState>>, Query(q): Query<MonthQuery>) -> ApiResult<Summary> {
     let conn = app.db.lock().unwrap();
     Ok(Json(summarize(&conn, q.month, today())?))
 }
@@ -502,7 +509,7 @@ fn summarize(conn: &Connection, requested_month: Option<String>, t: chrono::Naiv
 // ---------- Tendances ----------
 
 #[derive(Deserialize)]
-struct TrendQuery {
+pub(super) struct TrendQuery {
     months: Option<i32>,
 }
 
@@ -514,7 +521,7 @@ struct TrendRow {
     average: i64,
 }
 
-async fn trends(State(app): State<Arc<AppState>>, Query(q): Query<TrendQuery>) -> ApiResult<Value> {
+pub(super) async fn trends(State(app): State<Arc<AppState>>, Query(q): Query<TrendQuery>) -> ApiResult<Value> {
     let conn = app.db.lock().unwrap();
     let months = months_available(&conn)?;
     let (Some(first), Some(last)) = (months.first().and_then(|m| ym(m)), months.last().and_then(|m| ym(m))) else {
@@ -559,7 +566,7 @@ async fn trends(State(app): State<Arc<AppState>>, Query(q): Query<TrendQuery>) -
 
 // ---------- Paiements récurrents ----------
 
-async fn recurring(State(app): State<Arc<AppState>>) -> ApiResult<Value> {
+pub(super) async fn recurring(State(app): State<Arc<AppState>>) -> ApiResult<Value> {
     let items = crate::budget::detect_recurring(&app.db.lock().unwrap())?;
     let monthly = |kind: &str, fixed: Option<bool>| -> i64 {
         items
@@ -621,7 +628,7 @@ async fn delete_manual_recurring(State(app): State<Arc<AppState>>, Path(id): Pat
 // ---------- Opérations ----------
 
 #[derive(Deserialize)]
-struct TxQuery {
+pub(super) struct TxQuery {
     month: Option<String>,
     category: Option<String>,
     account: Option<String>,
@@ -657,7 +664,7 @@ struct Tx {
     excluded: bool,
 }
 
-async fn transactions(State(app): State<Arc<AppState>>, Query(q): Query<TxQuery>) -> ApiResult<Value> {
+pub(super) async fn transactions(State(app): State<Arc<AppState>>, Query(q): Query<TxQuery>) -> ApiResult<Value> {
     let mut wh: Vec<String> = vec!["1 = 1".into()];
     let mut ps: Vec<Sql> = Vec::new();
     if let Some(m) = q.month.as_deref().filter(|m| ym(m).is_some()) {
@@ -765,7 +772,7 @@ async fn transactions(State(app): State<Arc<AppState>>, Query(q): Query<TxQuery>
 }
 
 #[derive(Deserialize)]
-struct TxUpdate {
+pub(super) struct TxUpdate {
     /// Absent = inchangée, null = retour au classement automatique.
     #[serde(default, deserialize_with = "nullable")]
     category_id: Option<Option<i64>>,
@@ -773,7 +780,7 @@ struct TxUpdate {
     excluded: Option<bool>,
 }
 
-async fn update_transaction(
+pub(super) async fn update_transaction(
     State(app): State<Arc<AppState>>,
     Path(id): Path<i64>,
     Json(body): Json<TxUpdate>,
@@ -826,7 +833,7 @@ fn ensure_category(conn: &Connection, id: i64) -> Result<(), ApiError> {
 // ---------- Catégories ----------
 
 #[derive(Serialize)]
-struct Category {
+pub(super) struct Category {
     id: i64,
     name: String,
     icon: String,
@@ -839,7 +846,7 @@ struct Category {
     nature: Option<String>,
 }
 
-async fn list_categories(State(app): State<Arc<AppState>>) -> ApiResult<Vec<Category>> {
+pub(super) async fn list_categories(State(app): State<Arc<AppState>>) -> ApiResult<Vec<Category>> {
     let conn = app.db.lock().unwrap();
     let rows = conn
         .prepare(
@@ -866,7 +873,7 @@ async fn list_categories(State(app): State<Arc<AppState>>) -> ApiResult<Vec<Cate
 }
 
 #[derive(Deserialize)]
-struct CategoryInput {
+pub(super) struct CategoryInput {
     name: Option<String>,
     icon: Option<String>,
     kind: Option<String>,
@@ -909,7 +916,7 @@ fn validate_category(name: Option<&str>, icon: Option<&str>, kind: Option<&str>)
     Ok(())
 }
 
-async fn create_category(State(app): State<Arc<AppState>>, Json(b): Json<CategoryInput>) -> ApiResult<Value> {
+pub(super) async fn create_category(State(app): State<Arc<AppState>>, Json(b): Json<CategoryInput>) -> ApiResult<Value> {
     let (Some(name), Some(kind)) = (b.name.as_deref(), b.kind.as_deref()) else {
         return Err(ApiError::bad("nom et type requis"));
     };
@@ -930,7 +937,7 @@ async fn create_category(State(app): State<Arc<AppState>>, Json(b): Json<Categor
     }
 }
 
-async fn update_category(
+pub(super) async fn update_category(
     State(app): State<Arc<AppState>>,
     Path(id): Path<i64>,
     Json(b): Json<CategoryInput>,
@@ -986,7 +993,7 @@ async fn delete_category(State(app): State<Arc<AppState>>, Path(id): Path<i64>) 
 
 // ---------- Règles ----------
 
-async fn list_rules(State(app): State<Arc<AppState>>) -> ApiResult<Value> {
+pub(super) async fn list_rules(State(app): State<Arc<AppState>>) -> ApiResult<Value> {
     let conn = app.db.lock().unwrap();
     let rules: Vec<Value> = conn
         .prepare(
@@ -1015,7 +1022,7 @@ struct RuleInput {
     category_id: i64,
 }
 
-fn clean_pattern(p: &str) -> Result<String, ApiError> {
+pub(super) fn clean_pattern(p: &str) -> Result<String, ApiError> {
     let pattern = p.split_whitespace().collect::<Vec<_>>().join(" ");
     if pattern.chars().count() < 2 || pattern.len() > 80 {
         return Err(ApiError::bad("motif trop court ou trop long"));
@@ -1036,13 +1043,13 @@ async fn create_rule(State(app): State<Arc<AppState>>, Json(b): Json<RuleInput>)
 }
 
 #[derive(Deserialize)]
-struct RulesInput {
+pub(super) struct RulesInput {
     patterns: Vec<String>,
     category_id: i64,
 }
 
 /// Plusieurs motifs vers une même catégorie (suggestion acceptée), appliqués en une fois.
-async fn create_rules(State(app): State<Arc<AppState>>, Json(b): Json<RulesInput>) -> ApiResult<Value> {
+pub(super) async fn create_rules(State(app): State<Arc<AppState>>, Json(b): Json<RulesInput>) -> ApiResult<Value> {
     let patterns: Vec<String> = b.patterns.iter().map(|p| clean_pattern(p)).collect::<Result<_, _>>()?;
     if patterns.is_empty() || patterns.len() > 20 {
         return Err(ApiError::bad("de 1 à 20 motifs"));
@@ -1070,7 +1077,7 @@ async fn create_rules(State(app): State<Arc<AppState>>, Json(b): Json<RulesInput
     Ok(Json(json!({ "ok": true, "stats": stats })))
 }
 
-async fn rule_suggestions(State(app): State<Arc<AppState>>) -> ApiResult<Value> {
+pub(super) async fn rule_suggestions(State(app): State<Arc<AppState>>) -> ApiResult<Value> {
     let conn = app.db.lock().unwrap();
     let items = suggest::suggestions(&conn)?;
     let dismissed = suggest::dismissed(&conn)?.len();
@@ -1096,7 +1103,7 @@ async fn reset_suggestions(State(app): State<Arc<AppState>>) -> ApiResult<Value>
     Ok(Json(json!({ "ok": true })))
 }
 
-async fn delete_rule(State(app): State<Arc<AppState>>, Path(id): Path<i64>) -> ApiResult<Value> {
+pub(super) async fn delete_rule(State(app): State<Arc<AppState>>, Path(id): Path<i64>) -> ApiResult<Value> {
     let mut conn = app.db.lock().unwrap();
     if conn.execute("DELETE FROM rules WHERE id = ?1", [id])? == 0 {
         return Err(ApiError::not_found("règle inconnue"));
@@ -1107,7 +1114,7 @@ async fn delete_rule(State(app): State<Arc<AppState>>, Path(id): Path<i64>) -> A
 
 // ---------- Actions ----------
 
-async fn start_sync(State(app): State<Arc<AppState>>) -> ApiResult<Value> {
+pub(super) async fn start_sync(State(app): State<Arc<AppState>>) -> ApiResult<Value> {
     let already = app.syncing.load(Ordering::SeqCst);
     sync::spawn(app);
     Ok(Json(json!({ "started": !already })))

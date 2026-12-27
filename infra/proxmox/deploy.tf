@@ -8,9 +8,14 @@
 locals {
   staging_dir = "/root/${var.app_name}-deploy-${var.vm_id}"
 
+  # Direct deployment (var.release_file): the archive waits on the host until push.sh moves it into the CT.
+  release_path = var.release_file == null ? null : "${path.module}/${var.release_file}"
+  release_hash = local.release_path == null ? null : filesha256(local.release_path)
+  release_drop = "/root/${var.app_name}-release-${var.vm_id}.tar.gz"
+
   appctl = replace(replace(replace(file("${path.module}/files/appctl.sh"),
     "__APP_NAME__", var.app_name),
-    "__UPDATE_SERVICES__", join(" ", var.auto_update_services)),
+    "__UPDATE_SERVICES__", join(" ", local.release_path == null ? var.auto_update_services : [])),
   "__WAIT_SERVICE__", var.wait_service == null ? "" : var.wait_service)
 
   push_sh = file("${path.module}/files/push.sh")
@@ -23,13 +28,12 @@ locals {
       "compose.proxmox.yml" = file("${path.module}/files/compose.proxmox.yml")
     },
   )
-  secrets = {
+  secrets = merge({
     ".env"            = local.env_content
     "cloudflared.env" = local.cloudflared_env
     # bks : configuration et clé Enable Banking, lisibles par l'utilisateur de l'image seulement (push.sh).
     "config.toml" = local.bks_config
-    "eb.pem"      = local.bks_private_key
-  }
+  }, var.eb_private_key_file == null ? {} : { "eb.pem" = local.bks_private_key })
 
   # A single script that recreates the whole bundle under ./payload on the host (base64: no quoting issue,
   # any number of files with one file provisioner). push.sh runs it, then tars payload/ into the CT.
@@ -39,7 +43,32 @@ locals {
   ]))
 }
 
+# Nothing secret in it: the server binary, the compiled frontend and the Dockerfile.
+resource "terraform_data" "release" {
+  count = local.release_path == null ? 0 : 1
+
+  triggers_replace = {
+    container = proxmox_virtual_environment_container.app.id
+    release   = local.release_hash
+  }
+
+  connection {
+    type  = "ssh"
+    host  = var.ssh_host
+    port  = var.ssh_port
+    user  = "root"
+    agent = true
+  }
+
+  provisioner "file" {
+    source      = local.release_path
+    destination = local.release_drop
+  }
+}
+
 resource "terraform_data" "deploy" {
+  depends_on = [terraform_data.release]
+
   triggers_replace = {
     container = proxmox_virtual_environment_container.app.id
     bundle    = sha256(jsonencode(local.bundle))
@@ -48,7 +77,7 @@ resource "terraform_data" "deploy" {
     env     = nonsensitive(sha256(local.env_content))
     tunnel  = nonsensitive(sha256(local.cloudflared_env))
     config  = nonsensitive(sha256(local.bks_config))
-    key     = nonsensitive(sha256(local.bks_private_key))
+    key     = var.eb_private_key_file == null ? "in place" : nonsensitive(sha256(local.bks_private_key))
     options = "auto_update=${var.auto_update} interval=${var.auto_update_interval}"
   }
 
@@ -98,7 +127,7 @@ resource "terraform_data" "deploy" {
   # push.sh deletes the staging dir (it holds the .env) on exit, success or not.
   provisioner "remote-exec" {
     inline = [
-      "BKS_UID=${local.bks_uid} bash ${local.staging_dir}/push.sh ${var.vm_id} ${local.staging_dir} ${var.app_name} --auto-update ${var.auto_update} --interval ${var.auto_update_interval}",
+      "BKS_UID=${local.bks_uid} RELEASE=${local.release_drop} bash ${local.staging_dir}/push.sh ${var.vm_id} ${local.staging_dir} ${var.app_name} --auto-update ${var.auto_update} --interval ${var.auto_update_interval}",
     ]
   }
 }
