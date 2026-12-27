@@ -21,12 +21,14 @@ pub fn router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
-/// Frontend compilé en application monopage : toute route inconnue renvoie index.html.
+/// Frontend compilé en application monopage : toute route inconnue renvoie index.html, sauf sous /assets, où un
+/// fichier absent (page restée ouverte pendant une mise à jour) doit donner une 404 et non du HTML.
 pub fn with_spa(app: Router<Arc<AppState>>, state: &AppState) -> Router<Arc<AppState>> {
     let web_dir = state.cfg.server.web_dir.clone();
     let index = web_dir.join("index.html");
     if index.exists() {
-        app.fallback_service(ServeDir::new(&web_dir).fallback(ServeFile::new(&index)))
+        app.nest_service("/assets", ServeDir::new(web_dir.join("assets")))
+            .fallback_service(ServeDir::new(&web_dir).fallback(ServeFile::new(&index)))
     } else {
         tracing::warn!("{} introuvable : lance `pnpm build` dans web/", index.display());
         app.fallback(missing_frontend)

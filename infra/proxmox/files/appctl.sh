@@ -234,7 +234,7 @@ cmd_claude_login() {
 # Direct deployment (IMAGE_TAG=local-<hash>, see scripts/build.sh): assemble the image from the archive pushed by
 # Terraform. Same Dockerfile as the CI; the named contexts replace its two compilation stages.
 build_release() {
-  local tag ref dir
+  local tag ref dir want got
   tag="$(env_value IMAGE_TAG)"
   [[ "$tag" == local-* ]] || return 0
   ref="$("${COMPOSE[@]}" config --images bks | head -n1)"
@@ -243,11 +243,19 @@ build_release() {
     die "release.tar.gz does not match $tag: terraform apply -replace='terraform_data.release[0]' -replace=terraform_data.deploy"
   log "building $ref"
   dir="$(mktemp -d)"
-  tar -xzf "$STACK_DIR/release.tar.gz" -C "$dir"
+  # -m: the archive has fixed dates. BuildKit only compares size and date with the files of the previous build, and
+  # would keep an old index.html (same size, other script names).
+  tar -xzmf "$STACK_DIR/release.tar.gz" -C "$dir"
   mkdir "$dir/empty"
   docker buildx build --load --progress plain -t "$ref" -f "$dir/Dockerfile" \
     --build-context "server=$dir/server" --build-context "web=$dir/web" "$dir/empty" || { rm -rf "$dir"; die "image build failed"; }
+  want="$(cat "$dir/server/src/target/release/bks" "$dir/web/web/dist/index.html" | sha256sum)"
+  got="$(docker run --rm --network none --entrypoint cat "$ref" /usr/local/bin/bks /app/web/dist/index.html | sha256sum)"
   rm -rf "$dir"
+  if [[ "$want" != "$got" ]]; then
+    docker image rm "$ref" >/dev/null || true
+    die "the image does not contain the files of release.tar.gz, the running version is kept"
+  fi
 }
 
 # Local builds other than the running one.
