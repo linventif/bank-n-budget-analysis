@@ -14,6 +14,8 @@ export interface Category {
   role: string | null;
   tx_count: number;
   nature: "vital" | "plaisir" | null;
+  /** Catégorie principale (null = c'en est une). */
+  parent_id: number | null;
 }
 
 export interface Account {
@@ -48,6 +50,8 @@ export interface CatAmount {
   prev_cents: number;
   avg_cents: number;
   budget_cents: number | null;
+  /** Sous-catégories, déjà comptées dans les montants ci-dessus. */
+  children?: CatAmount[];
 }
 
 export interface Summary {
@@ -70,9 +74,18 @@ export interface Summary {
   top_merchants: { merchant: string; name: string; amount_cents: number; count: number; category_id: number | null }[];
 }
 
+export interface TrendRow {
+  category_id: number | null;
+  values: number[];
+  total: number;
+  average: number;
+  /** Sous-catégories, déjà comptées dans la ligne. */
+  children?: TrendRow[];
+}
+
 export interface Trends {
   months: string[];
-  rows: { category_id: number | null; values: number[]; total: number; average: number }[];
+  rows: TrendRow[];
   expenses: number[];
   income: number[];
 }
@@ -267,13 +280,24 @@ export interface AiProgress {
   recent: AiDecision[];
 }
 
+export interface AiHealth {
+  provider: "vllm" | "ollama" | "claude";
+  /** Adresse du serveur local, ou chemin du programme `claude`. */
+  url: string;
+  reachable: boolean;
+  model_installed: boolean;
+  model: string;
+  models: string[];
+  hint: string | null;
+}
+
 export interface Status {
   syncing: boolean;
   last_sync_message: string | null;
   enable_banking: boolean;
   ai: {
     enabled: boolean;
-    health: { provider: "vllm" | "ollama"; url: string; reachable: boolean; model_installed: boolean; model: string; models: string[] } | null;
+    health: AiHealth | null;
     progress: AiProgress;
   };
   counts: { transactions: number; uncategorized: number; to_review: number };
@@ -325,6 +349,13 @@ export interface Me {
   has_passkeys: boolean;
   public_url: string;
   public_dashboard?: boolean;
+}
+
+/** Connecteurs Claude (MCP) : gérés uniquement en local. */
+export interface Connectors {
+  url: string | null;
+  local_url: string;
+  items: { id: number; name: string; can_write: boolean; created_at: string; last_used_at: string | null }[];
 }
 
 export interface Devices {
@@ -395,6 +426,9 @@ export const api = {
   renamePasskey: (id: number, name: string) => call<{ ok: true }>("PATCH", `/devices/passkeys/${id}`, { name }),
   deletePasskey: (id: number) => call<{ ok: true }>("DELETE", `/devices/passkeys/${id}`),
   revokeSession: (id: number) => call<{ ok: true }>("DELETE", `/devices/sessions/${id}`),
+  connectors: () => call<Connectors>("GET", "/connectors"),
+  createConnector: (name: string, can_write: boolean) => call<{ token: string }>("POST", "/connectors", { name, can_write }),
+  deleteConnector: (id: number) => call<{ ok: true }>("DELETE", `/connectors/${id}`),
   status: () => call<Status>("GET", "/status"),
   accounts: () => call<Account[]>("GET", "/accounts"),
   summary: (month?: string) => call<Summary>("GET", `/summary${qs({ month })}`),

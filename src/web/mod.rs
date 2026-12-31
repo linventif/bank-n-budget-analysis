@@ -4,6 +4,7 @@ pub mod budget_api;
 pub mod html;
 pub mod local;
 pub mod market_api;
+pub mod mcp;
 pub mod public;
 
 use axum::http::StatusCode;

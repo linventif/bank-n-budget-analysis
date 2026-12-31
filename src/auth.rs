@@ -74,6 +74,7 @@ impl Auth {
         let webauthn = WebauthnBuilder::new(&rp_id, &origin)
             .map_err(wa)?
             .rp_name("bks")
+            .append_allowed_origin(&crate::android::webauthn_origin())
             .timeout(Duration::from_secs(120))
             .build()
             .map_err(wa)?;
@@ -276,6 +277,52 @@ pub fn cookie_value(header: &str) -> Option<&str> {
         .map(str::trim)
         .find_map(|kv| kv.strip_prefix(COOKIE).and_then(|rest| rest.strip_prefix('=')))
         .filter(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+// ---------- Connecteurs Claude (MCP) ----------
+
+const CONNECTOR_PREFIX: &str = "bks_";
+
+#[derive(Serialize)]
+pub struct Connector {
+    pub id: i64,
+    pub name: String,
+    pub can_write: bool,
+    pub created_at: String,
+    pub last_used_at: Option<String>,
+}
+
+/// Crée un connecteur et renvoie son jeton : il n'est plus affichable ensuite.
+pub fn create_connector(conn: &Connection, name: &str, can_write: bool) -> Result<String> {
+    let token = format!("{CONNECTOR_PREFIX}{}", random_token());
+    conn.execute(
+        "INSERT INTO connectors (name, token_hash, can_write, created_at) VALUES (?1, ?2, ?3, ?4)",
+        params![name, hash(&token), can_write, db::now()],
+    )?;
+    Ok(token)
+}
+
+/// Droit d'écriture du connecteur, `None` si le jeton est inconnu ou révoqué.
+pub fn check_connector(conn: &Connection, token: &str) -> Result<Option<bool>> {
+    if !token.starts_with(CONNECTOR_PREFIX) {
+        return Ok(None);
+    }
+    let row: Option<(i64, bool)> = conn
+        .query_row("SELECT id, can_write FROM connectors WHERE token_hash = ?1", [hash(token)], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    if let Some((id, _)) = row {
+        conn.execute("UPDATE connectors SET last_used_at = ?1 WHERE id = ?2", params![db::now(), id])?;
+    }
+    Ok(row.map(|(_, can_write)| can_write))
+}
+
+pub fn connectors(conn: &Connection) -> Result<Vec<Connector>> {
+    Ok(conn
+        .prepare("SELECT id, name, can_write, created_at, last_used_at FROM connectors ORDER BY id")?
+        .query_map([], |r| {
+            Ok(Connector { id: r.get(0)?, name: r.get(1)?, can_write: r.get(2)?, created_at: r.get(3)?, last_used_at: r.get(4)? })
+        })?
+        .collect::<Result<_, _>>()?)
 }
 
 // ---------- Appareils (interface locale) ----------

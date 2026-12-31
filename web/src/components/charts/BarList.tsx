@@ -13,6 +13,8 @@ export type BarRow = {
   /** Repère de comparaison (moyenne) dessiné comme un trait sur la barre. */
   reference?: number;
   count?: number;
+  /** Sous-catégorie : déjà comptée dans la ligne principale qui la précède. */
+  child?: boolean;
   onClick?: () => void;
 };
 
@@ -28,12 +30,14 @@ export function BarList(props: { rows: BarRow[]; total: number; referenceLabel?:
         {(r) => {
           const w = () => (Math.max(r.value, 0) / max()) * 100;
           const ref = () => (r.reference != null && r.reference > 0 ? (r.reference / max()) * 100 : null);
+          // Le retrait d'une sous-catégorie (pl-7) ne change pas l'échelle : même longueur pour un même montant.
+          const scaled = (pct: number) => (r.child ? `(100% + 1.75rem) * ${pct / 100}` : `${pct}%`);
           const tip = () =>
             `${r.label} : ${money(r.value)}` +
             (r.count != null ? ` · ${r.count} opération${r.count > 1 ? "s" : ""}` : "") +
             (r.reference != null ? ` · ${props.referenceLabel ?? "référence"} ${money0(r.reference)}` : "");
           return (
-            <li>
+            <li class={r.child ? "pl-7" : ""}>
               <button
                 type="button"
                 class="hover:bg-base-200 focus-visible:bg-base-200 grid w-full grid-cols-[auto_1fr_auto] items-center gap-x-3 rounded-xl px-2 py-1.5 text-left outline-none"
@@ -52,17 +56,17 @@ export function BarList(props: { rows: BarRow[]; total: number; referenceLabel?:
                     <span class="text-muted num shrink-0 text-xs">{props.total > 0 ? percent(r.value / props.total) : ""}</span>
                   </div>
                   <div class="relative mt-1 h-2">
-                    <div class="absolute inset-y-0 left-0 rounded-r-[4px]" style={{ width: `${w()}%`, background: "var(--series-1)" }} />
+                    <div class="absolute inset-y-0 left-0 rounded-r-[4px]" style={{ width: `calc(${scaled(w())})`, background: "var(--series-1)", opacity: r.child ? 0.55 : 1 }} />
                     <Show when={ref()}>
                       <div
                         class="absolute -top-1 -bottom-1 w-0.5 rounded-full"
-                        style={{ left: `calc(${ref()}% - 1px)`, background: "var(--ink-muted)" }}
+                        style={{ left: `calc(${scaled(ref()!)} - 1px)`, background: "var(--ink-muted)" }}
                       />
                     </Show>
                   </div>
                 </div>
                 <div class="min-w-[5.5rem] text-right">
-                  <div class="num text-sm font-semibold">{money0(r.value)}</div>
+                  <div class={`num text-sm ${r.child ? "text-ink-2" : "font-semibold"}`}>{money0(r.value)}</div>
                   <Show when={r.reference != null}>
                     <div class="text-muted num text-[11px]">
                       {props.referenceLabel ?? "réf."} {money0(r.reference!)}

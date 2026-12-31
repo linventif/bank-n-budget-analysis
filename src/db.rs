@@ -259,6 +259,19 @@ CREATE TABLE recurring_manual (
 -- Poste actif seulement sur une plage de mois (AAAA-MM, bornes incluses) : aide qui commence en janvier…
 ALTER TABLE budget_lines ADD COLUMN from_month TEXT;
 ALTER TABLE budget_lines ADD COLUMN until_month TEXT;
+"#, r#"
+-- Connecteurs Claude (MCP) : un jeton par connecteur, seul son hachage est stocké.
+CREATE TABLE connectors (
+    id           INTEGER PRIMARY KEY,
+    name         TEXT NOT NULL,
+    token_hash   TEXT NOT NULL UNIQUE,    -- SHA-256 du jeton
+    can_write    INTEGER NOT NULL,        -- 0 = consultation seule
+    created_at   TEXT NOT NULL,
+    last_used_at TEXT
+);
+"#, r#"
+-- Sous-catégories, sur un seul niveau : le total d'une catégorie comprend ses sous-catégories.
+ALTER TABLE categories ADD COLUMN parent_id INTEGER REFERENCES categories(id) ON DELETE SET NULL;
 "#];
 
 /// Catégories proposées au départ (toutes modifiables). Les descriptions guident l'IA.
@@ -305,6 +318,13 @@ fn seed_categories(tx: &rusqlite::Transaction) -> rusqlite::Result<()> {
     tx.execute("UPDATE categories SET role = 'internal' WHERE name = 'Virements internes'", [])?;
     tx.execute("UPDATE categories SET role = 'savings' WHERE name = 'Épargne & placements'", [])?;
     Ok(())
+}
+
+/// Sous-catégorie → catégorie principale.
+pub fn category_parents(conn: &Connection) -> rusqlite::Result<std::collections::HashMap<i64, i64>> {
+    conn.prepare("SELECT id, parent_id FROM categories WHERE parent_id IS NOT NULL")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect()
 }
 
 pub fn open(path: &Path) -> Result<Connection> {

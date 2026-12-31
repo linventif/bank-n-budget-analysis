@@ -1,7 +1,9 @@
 mod ai;
+mod android;
 mod auth;
 mod budget;
 mod categorize;
+mod claude;
 mod config;
 mod db;
 mod eb;
@@ -78,7 +80,7 @@ async fn main() -> Result<()> {
     );
     tracing::info!("redirect URL à déclarer chez Enable Banking : {}", cfg.redirect_url());
 
-    let ai = if cfg.ai.enabled { Some(ai::Client::new(cfg.ai.clone())?) } else { None };
+    let ai = ai::Client::new(cfg.ai.clone())?;
     let auth = auth::Auth::new(&cfg.server.public_url)?;
     if cfg.server.public_dashboard {
         tracing::info!("tableau de bord public sur {} (connexion par passkey)", cfg.server.public_url);

@@ -37,6 +37,7 @@ data_disk_size_gb = 8 # images + base SQLite (quelques Mo)
 compose_file         = "../../compose.yml"
 auto_update_services = ["bks"]
 # image_tag          = "sha-<commit>"   # épingler / revenir en arrière
+# release_file       = "../../build/release.tar.gz"   # compilé ici et envoyé directement (scripts/deploy.sh), sans la CI
 
 public_hostnames = {
   "bks.example.com" = "http://localhost:9889"
@@ -52,10 +53,11 @@ public_url          = "https://bks.example.com"
 legal_contact_email = "contact@exemple.fr"
 
 eb_app_id           = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
-eb_private_key_file = "/home/me/.config/bank-analysis/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.pem" # hors du dépôt
+eb_private_key_file = "/home/me/.config/bank-analysis/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.pem" # hors du dépôt ; null = garder celle du conteneur
 eb_countries        = ["FR"]
 # eb_auto_sync_hours = 8
 
 # ai = { provider = "ollama", url = "http://10.10.10.x:11434", model = "qwen3:4b" }   # null = désactivée
+# ai_claude = true   # à défaut d'IA locale, ton abonnement Claude (puis : bksctl claude-login)
 
 # admin_access = true   # 9890 joignable depuis l'hôte Proxmox seulement (tunnel SSH)

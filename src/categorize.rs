@@ -1,9 +1,10 @@
 //! Catégorisation, par ordre de priorité :
 //! 1. choix manuel (`user`) : jamais modifié automatiquement ;
 //! 2. règles (`rule`) : « le libellé contient … » ;
-//! 3. mémoire (`memory`) : même marchand qu'une opération classée à la main ;
+//! 3. mémoire (`memory`) : même marchand qu'une opération classée à la main (et même montant quand le libellé ne nomme
+//!    qu'un intermédiaire comme PayPal) ;
 //! 4. virements internes (`transfer`) : à son propre nom, paires débit/crédit entre ses comptes, coffres Revolut ;
-//! 5. IA locale (`ai`) pour le reste.
+//! 5. IA (`ai`) pour le reste : modèle local, abonnement Claude, ou Claude par le connecteur MCP (`web::mcp`).
 
 use crate::{AppState, ai, merchant};
 use anyhow::{Result, bail};
@@ -37,6 +38,11 @@ pub struct Stats {
 }
 
 const OPEN: &str = "(category_source IS NULL OR category_source = 'ai')";
+
+/// Écart entre deux échéances d'un même achat (156,73 € puis 156,74 €), en centimes.
+const INSTALMENT_ROUNDING: i64 = 2;
+/// Exemples donnés à l'IA.
+const EXAMPLES_MAX: usize = 40;
 
 static SAVINGS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(to|from|vers|depuis)\s+.*(savings|investment|invest|vault|coffre|épargne|epargne|pocket|livret|portfolio|robo|crypto|bourse|stocks)").unwrap()
@@ -100,8 +106,27 @@ pub fn apply_deterministic(conn: &mut Connection) -> Result<Stats> {
             "UPDATE transactions SET category_id = ?1, category_source = 'memory', category_confidence = 1
              WHERE merchant = ?2 AND (amount_cents < 0) = ?3 AND {OPEN}"
         ))?;
-        for (m, debit, cat) in &memory {
+        for (m, debit, cat) in memory.iter().filter(|(m, ..)| !merchant::is_generic(m)) {
             st.memory += upd.execute(params![cat, m, debit])?;
+        }
+
+        // « PAYPAL *PAIEMENT » réunit des achats sans rapport : seules les échéances du même montant (arrondi compris)
+        // suivent le choix manuel, le plus récent d'abord.
+        let choices: Vec<(String, i64, i64)> = tx
+            .prepare(
+                "SELECT merchant, amount_cents, category_id FROM transactions
+                 WHERE category_source = 'user' AND category_id IS NOT NULL AND merchant IS NOT NULL AND amount_cents <> 0
+                 ORDER BY day DESC, id DESC",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<_, _>>()?;
+        let mut upd = tx.prepare(&format!(
+            "UPDATE transactions SET category_id = ?1, category_source = 'memory', category_confidence = 1
+             WHERE merchant = ?2 AND amount_cents BETWEEN ?3 - {INSTALMENT_ROUNDING} AND ?3 + {INSTALMENT_ROUNDING}
+               AND (amount_cents < 0) = (?3 < 0) AND amount_cents <> 0 AND {OPEN}"
+        ))?;
+        for (m, amount, cat) in choices.iter().filter(|(m, ..)| merchant::is_generic(m)) {
+            st.memory += upd.execute(params![cat, m, amount])?;
         }
     }
 
@@ -248,7 +273,6 @@ pub fn spawn_ai(state: Arc<AppState>, reclassify: bool) {
         *state.ai_progress.lock().unwrap() = AiProgress {
             running: true,
             started_at: Some(crate::db::now()),
-            model: state.ai.as_ref().map(|a| a.model().to_string()),
             ..Default::default()
         };
         let result = run_ai(&state, reclassify).await;
@@ -265,14 +289,62 @@ pub fn spawn_ai(state: Arc<AppState>, reclassify: bool) {
     });
 }
 
-struct Group {
-    merchant: String,
-    debit: bool,
-    count: usize,
-    label: String,
-    counterparty: Option<String>,
-    avg_cents: f64,
-    code: Option<String>,
+/// Un marchand et toutes ses opérations de même sens encore sans catégorie.
+pub struct Group {
+    pub merchant: String,
+    pub debit: bool,
+    pub count: usize,
+    pub label: String,
+    pub counterparty: Option<String>,
+    pub avg_cents: f64,
+    pub code: Option<String>,
+    pub last_day: Option<String>,
+}
+
+/// Marchands à classer, les plus fréquents d'abord.
+pub fn pending(conn: &Connection) -> Result<Vec<Group>> {
+    Ok(conn
+        .prepare(
+            "SELECT merchant, amount_cents < 0, COUNT(*), MAX(label), MAX(counterparty), AVG(amount_cents),
+                    MAX(json_extract(raw, '$.bank_transaction_code.code')), MAX(day)
+             FROM transactions
+             WHERE category_id IS NULL AND amount_cents <> 0 AND merchant IS NOT NULL
+             GROUP BY merchant, amount_cents < 0
+             ORDER BY COUNT(*) DESC, merchant",
+        )?
+        .query_map([], |r| {
+            Ok(Group {
+                merchant: r.get(0)?,
+                debit: r.get(1)?,
+                count: r.get::<_, i64>(2)? as usize,
+                label: r.get(3)?,
+                counterparty: r.get(4)?,
+                avg_cents: r.get(5)?,
+                code: r.get(6)?,
+                last_day: r.get(7)?,
+            })
+        })?
+        .collect::<Result<_, _>>()?)
+}
+
+/// Classe un marchand comme le ferait l'IA : les choix manuels, règles et virements détectés ne bougent pas,
+/// un classement précédent de l'IA est remplacé. Renvoie le nombre d'opérations modifiées.
+pub fn assign_merchant(conn: &Connection, merchant: &str, debit: bool, category: i64, confidence: f64) -> Result<usize> {
+    Ok(conn.execute(
+        &format!(
+            "UPDATE transactions SET category_id = ?1, category_source = 'ai', category_confidence = ?2
+             WHERE merchant = ?3 AND (amount_cents < 0) = ?4 AND amount_cents <> 0 AND {OPEN}"
+        ),
+        params![category, confidence, merchant, debit],
+    )?)
+}
+
+/// Pareil pour une seule opération. `false` si elle est déjà classée par une étape prioritaire (ou inconnue).
+pub fn assign_transaction(conn: &Connection, id: i64, category: i64, confidence: f64) -> Result<bool> {
+    Ok(conn.execute(
+        &format!("UPDATE transactions SET category_id = ?1, category_source = 'ai', category_confidence = ?2 WHERE id = ?3 AND {OPEN}"),
+        params![category, confidence, id],
+    )? > 0)
 }
 
 struct Cat {
@@ -284,13 +356,7 @@ struct Cat {
 
 async fn run_ai(state: &AppState, reclassify: bool) -> Result<String> {
     let Some(client) = state.ai.as_ref() else { bail!("IA désactivée") };
-    let health = client.health().await;
-    if !health.reachable {
-        bail!("le serveur IA ({}) ne répond pas : {}", health.url, client.setup_hint());
-    }
-    if !health.model_installed {
-        bail!("le modèle {} n'est pas servi par {} ({})", client.model(), health.url, client.setup_hint());
-    }
+    let model = &client.backend().await?;
 
     let (cats, examples, groups) = {
         let conn = state.db.lock().unwrap();
@@ -302,38 +368,24 @@ async fn run_ai(state: &AppState, reclassify: bool) -> Result<String> {
             )?;
         }
         let cats: Vec<Cat> = conn
-            .prepare("SELECT id, name, kind, description FROM categories ORDER BY position, id")?
+            .prepare(
+                "SELECT c.id, c.name, c.kind, CASE WHEN p.id IS NULL THEN '' ELSE 'sous-catégorie de « ' || p.name || ' », ' END || c.description
+                 FROM categories c LEFT JOIN categories p ON p.id = c.parent_id ORDER BY c.position, c.id",
+            )?
             .query_map([], |r| Ok(Cat { id: r.get(0)?, name: r.get(1)?, kind: r.get(2)?, description: r.get(3)? }))?
             .collect::<Result<_, _>>()?;
         let examples: Vec<(String, String)> = conn
             .prepare(
                 "SELECT t.merchant, c.name FROM transactions t JOIN categories c ON c.id = t.category_id
                  WHERE t.category_source IN ('user', 'rule') AND t.merchant IS NOT NULL
-                 GROUP BY t.merchant ORDER BY MAX(t.day) DESC LIMIT 40",
+                 GROUP BY t.merchant ORDER BY MAX(t.day) DESC",
             )?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            // « PAYPAL *PAIEMENT → Véhicule » ferait classer là tous les achats PayPal.
+            .filter(|e: &rusqlite::Result<(String, String)>| !e.as_ref().is_ok_and(|(m, _)| merchant::is_generic(m)))
+            .take(EXAMPLES_MAX)
             .collect::<Result<_, _>>()?;
-        let groups: Vec<Group> = conn
-            .prepare(
-                "SELECT merchant, amount_cents < 0, COUNT(*), MAX(label), MAX(counterparty), AVG(amount_cents),
-                        MAX(json_extract(raw, '$.bank_transaction_code.code'))
-                 FROM transactions
-                 WHERE category_id IS NULL AND amount_cents <> 0 AND merchant IS NOT NULL
-                 GROUP BY merchant, amount_cents < 0
-                 ORDER BY COUNT(*) DESC",
-            )?
-            .query_map([], |r| {
-                Ok(Group {
-                    merchant: r.get(0)?,
-                    debit: r.get(1)?,
-                    count: r.get::<_, i64>(2)? as usize,
-                    label: r.get(3)?,
-                    counterparty: r.get(4)?,
-                    avg_cents: r.get(5)?,
-                    code: r.get(6)?,
-                })
-            })?
-            .collect::<Result<_, _>>()?;
+        let groups = pending(&conn)?;
         (cats, examples, groups)
     };
     if groups.is_empty() {
@@ -344,14 +396,15 @@ async fn run_ai(state: &AppState, reclassify: bool) -> Result<String> {
         .into_iter()
         .flat_map(|debit| {
             let g: Vec<&Group> = groups.iter().filter(|g| g.debit == debit).collect();
-            g.chunks(client.batch_size()).map(|c| (debit, c.to_vec())).collect::<Vec<_>>()
+            g.chunks(model.batch_size()).map(|c| (debit, c.to_vec())).collect::<Vec<_>>()
         })
         .collect();
     {
         let mut p = state.ai_progress.lock().unwrap();
         p.total = groups.len();
         p.batches_total = batches.len();
-        p.message = Some(format!("{} marchands à classer avec {}", groups.len(), client.model()));
+        p.model = Some(model.model());
+        p.message = Some(format!("{} marchands à classer avec {}", groups.len(), model.model()));
     }
 
     // Préparation des requêtes (prompt par lot), puis envoi avec `concurrency` lots en vol.
@@ -380,10 +433,11 @@ async fn run_ai(state: &AppState, reclassify: bool) -> Result<String> {
 
     let mut queue = prepared.iter().enumerate();
     let mut in_flight = futures::stream::FuturesUnordered::new();
-    for (i, p) in queue.by_ref().take(client.concurrency()) {
-        in_flight.push(classify_batch(state, client, &examples, p, i));
+    for (i, p) in queue.by_ref().take(model.concurrency()) {
+        in_flight.push(classify_batch(state, model, &examples, p, i));
     }
     let mut cancelled = false;
+    let mut last_error = None;
     loop {
         // Vérifie la demande d'arrêt toutes les 500 ms sans attendre la fin d'un lot
         // (`FuturesUnordered::next` peut être abandonné sans perte).
@@ -399,7 +453,7 @@ async fn run_ai(state: &AppState, reclassify: bool) -> Result<String> {
         };
         let Some((idx, reported, result)) = next else { break };
         if let Some((i, q)) = queue.next() {
-            in_flight.push(classify_batch(state, client, &examples, q, i));
+            in_flight.push(classify_batch(state, model, &examples, q, i));
         }
         let p = &prepared[idx];
         let mut prog = state.ai_progress.lock().unwrap();
@@ -409,6 +463,7 @@ async fn run_ai(state: &AppState, reclassify: bool) -> Result<String> {
         if let Err(e) = result {
             prog.failures += 1;
             tracing::warn!("lot IA en échec : {e:#}");
+            last_error = Some(format!("{e:#}"));
         }
     }
     // Abandon des requêtes encore en vol : la connexion est fermée, le serveur les annule.
@@ -422,8 +477,8 @@ async fn run_ai(state: &AppState, reclassify: bool) -> Result<String> {
     }
 
     let mut msg = format!("IA : {classified} marchand(s) classé(s) sur {}", groups.len());
-    if failures > 0 {
-        msg += &format!(" ({failures} lot(s) en échec, voir les logs)");
+    if let Some(e) = last_error {
+        msg += &format!(" ({failures} lot(s) en échec : {e})");
     }
     Ok(msg)
 }
@@ -437,7 +492,7 @@ struct Prepared<'a> {
 
 async fn classify_batch(
     state: &AppState,
-    client: &ai::Client,
+    model: &ai::Backend<'_>,
     examples: &[(String, String)],
     p: &Prepared<'_>,
     idx: usize,
@@ -453,9 +508,9 @@ async fn classify_batch(
         }
         reported.fetch_add(1, Ordering::SeqCst);
     };
-    let r = client.classify(&choices, examples, &p.items, direction, &apply).await;
+    let r = model.classify(&choices, examples, &p.items, direction, &apply).await;
     tracing::info!("lot IA de {} marchands en {:.1}s", p.batch.len(), started.elapsed().as_secs_f32());
-    (idx, reported.load(Ordering::SeqCst), r.map(|_| ()))
+    (idx, reported.load(Ordering::SeqCst), r)
 }
 
 /// Enregistre une réponse du modèle et met à jour l'avancement visible dans l'interface.
@@ -484,4 +539,37 @@ fn apply_answer(state: &AppState, p: &Prepared<'_>, a: &ai::Answer) -> Result<()
         prog.recent.truncate(RECENT_MAX);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn add(conn: &Connection, id: i64, label: &str, amount: i64, user_category: Option<i64>) {
+        conn.execute(
+            "INSERT INTO transactions (id, account_hash, fingerprint, status, booking_date, amount_cents, currency, label, raw, first_seen, category_id, category_source)
+             VALUES (?1, 'test', ?1, 'BOOK', '2026-12-01', ?2, 'EUR', ?3, '{}', '2026-12-01', ?4, IIF(?4 IS NULL, NULL, 'user'))",
+            params![id, amount, label, user_category],
+        )
+        .unwrap();
+    }
+
+    /// Un choix manuel sur un libellé PayPal générique ne vaut que pour les échéances du même achat.
+    #[test]
+    fn memory_of_generic_merchants() {
+        let mut conn = crate::db::open(std::path::Path::new(":memory:")).unwrap();
+        conn.execute("INSERT INTO accounts (hash, aspsp_name, currency, raw) VALUES ('test', 'Test', 'EUR', '{}')", []).unwrap();
+        let cat: i64 = conn.query_row("SELECT id FROM categories WHERE kind = 'expense' ORDER BY id LIMIT 1", [], |r| r.get(0)).unwrap();
+        add(&conn, 1, "Paypal *paiement 4x", -15673, Some(cat));
+        add(&conn, 2, "Paypal *paiement 4x", -15674, None);
+        add(&conn, 3, "Paypal *paiement 4x", -2812, None);
+        add(&conn, 4, "Paypal *paiement 4x", 15673, None);
+        add(&conn, 5, "Paypal *ovh", -2039, Some(cat));
+        add(&conn, 6, "Paypal *ovh", -622, None);
+        backfill_merchants(&conn).unwrap();
+        assert_eq!(apply_deterministic(&mut conn).unwrap().memory, 2);
+        let mut remembered = conn.prepare("SELECT id FROM transactions WHERE category_source = 'memory' ORDER BY id").unwrap();
+        let ids: Vec<i64> = remembered.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+        assert_eq!(ids, [2, 6]);
+    }
 }

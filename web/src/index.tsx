@@ -11,6 +11,19 @@ import Enroll from "./pages/Enroll";
 import Login from "./pages/Login";
 import { store } from "./store";
 
+// Page left open while the server was updated: its old scripts are gone, only a reload finds the new ones. At most once
+// a minute, so that a broken server does not cause a loop.
+window.addEventListener("vite:preloadError", () => {
+  try {
+    const last = Number(sessionStorage.getItem("bks-reloaded") ?? 0);
+    if (Date.now() - last < 60_000) return;
+    sessionStorage.setItem("bks-reloaded", String(Date.now()));
+  } catch {
+    return;
+  }
+  location.reload();
+});
+
 // Icônes Lucide embarquées : aucune requête réseau pour les afficher.
 addCollection(lucide);
 

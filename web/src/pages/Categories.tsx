@@ -26,7 +26,9 @@ export default function Categories() {
     <div class="flex flex-col gap-5">
       <div>
         <h1 class="text-2xl font-semibold tracking-tight">Catégories</h1>
-        <p class="text-muted text-sm">Organise-les comme tu veux. Les descriptions aident l'IA à choisir.</p>
+        <p class="text-muted text-sm">
+          Organise-les comme tu veux. Les descriptions aident l'IA à choisir. Le total d'une catégorie comprend ses sous-catégories.
+        </p>
       </div>
 
       <div class="grid gap-5 xl:grid-cols-[minmax(0,1fr)_24rem]">
@@ -58,9 +60,34 @@ export default function Categories() {
   );
 }
 
+/** Range une catégorie dans une autre du même type (un seul niveau). */
+function ParentSelect(props: { kind: Kind; self?: Category; value: number | null; none: string; onChange: (id: number | null) => void; class?: string }) {
+  const options = () => store.categories().filter((c) => c.kind === props.kind && c.parent_id == null && c.id !== props.self?.id);
+  return (
+    <select
+      class={`select ${props.class ?? ""}`}
+      aria-label="Catégorie principale"
+      title="Ranger dans une catégorie principale"
+      onChange={(e) => props.onChange(e.currentTarget.value ? Number(e.currentTarget.value) : null)}
+    >
+      <option value="" selected={props.value == null}>
+        {props.value == null ? props.none : "Aucune : catégorie principale"}
+      </option>
+      <For each={options()}>
+        {(c) => (
+          <option value={String(c.id)} selected={c.id === props.value}>
+            Dans {c.name}
+          </option>
+        )}
+      </For>
+    </select>
+  );
+}
+
 function CategoryRow(props: { c: Category; onSave: (p: Partial<Category>) => void }) {
   const c = () => props.c;
   const [confirm, setConfirm] = createSignal(false);
+  const hasChildren = () => store.categories().some((x) => x.parent_id === c().id);
   const remove = async () => {
     try {
       await api.deleteCategory(c().id);
@@ -72,7 +99,7 @@ function CategoryRow(props: { c: Category; onSave: (p: Partial<Category>) => voi
   };
 
   return (
-    <li class="grid grid-cols-[auto_minmax(0,1fr)_auto] items-start gap-x-3 gap-y-2 px-4 py-3 sm:px-5">
+    <li class={`grid grid-cols-[auto_minmax(0,1fr)_auto] items-start gap-x-3 gap-y-2 py-3 pr-4 sm:pr-5 ${c().parent_id != null ? "pl-10 sm:pl-14" : "pl-4 sm:pl-5"}`}>
       <IconPicker value={c().icon} onChange={(icon) => props.onSave({ icon })} />
       <div class="flex min-w-0 flex-col gap-1.5">
         <div class="flex flex-wrap items-center gap-2">
@@ -92,6 +119,16 @@ function CategoryRow(props: { c: Category; onSave: (p: Partial<Category>) => voi
             <span class="badge badge-ghost badge-xs" title="Utilisée par la détection automatique des virements">
               auto
             </span>
+          </Show>
+          <Show when={!hasChildren() && !c().role}>
+            <ParentSelect
+              kind={c().kind}
+              self={c()}
+              value={c().parent_id}
+              none="Ranger dans…"
+              onChange={(parent_id) => props.onSave({ parent_id })}
+              class="select-xs select-ghost text-muted w-auto max-w-52"
+            />
           </Show>
         </div>
         <input
@@ -142,10 +179,11 @@ function NewCategory(props: { kind: Kind }) {
   const [name, setName] = createSignal("");
   const [icon, setIcon] = createSignal("lucide:tag");
   const [description, setDescription] = createSignal("");
+  const [parent, setParent] = createSignal<number | null>(null);
   const create = async (e: Event) => {
     e.preventDefault();
     try {
-      await api.createCategory({ name: name().trim(), icon: icon(), kind: props.kind, description: description().trim() });
+      await api.createCategory({ name: name().trim(), icon: icon(), kind: props.kind, description: description().trim(), parent_id: parent() });
       store.toast(`Catégorie « ${name().trim()} » créée`, "success");
       store.bump();
       dialog.close();
@@ -161,6 +199,7 @@ function NewCategory(props: { kind: Kind }) {
           setName("");
           setIcon("lucide:tag");
           setDescription("");
+          setParent(null);
           dialog.showModal();
         }}
       >
@@ -178,6 +217,10 @@ function NewCategory(props: { kind: Kind }) {
               <input class="input w-full" value={name()} onInput={(e) => setName(e.currentTarget.value)} required maxLength={60} />
             </fieldset>
           </div>
+          <fieldset class="fieldset">
+            <legend class="fieldset-legend">Ranger dans</legend>
+            <ParentSelect kind={props.kind} value={parent()} none="Aucune : catégorie principale" onChange={setParent} class="w-full" />
+          </fieldset>
           <fieldset class="fieldset">
             <legend class="fieldset-legend">Description pour l'IA</legend>
             <textarea

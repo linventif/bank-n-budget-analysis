@@ -152,7 +152,7 @@ pub async fn require_session(State(app): State<Arc<AppState>>, req: Request, nex
     }
 }
 
-/// Côté public : hôte attendu uniquement, et Origin obligatoire et identique pour toute écriture.
+/// Côté public : hôte attendu uniquement, et Origin obligatoire et identique pour toute écriture (hors connecteur).
 pub async fn public_guard(State(app): State<Arc<AppState>>, req: Request, next: Next) -> Response {
     let public = &app.cfg.server.public_url;
     let expected_host = public.split_once("://").map_or(public.as_str(), |(_, h)| h);
@@ -161,18 +161,24 @@ pub async fn public_guard(State(app): State<Arc<AppState>>, req: Request, next: 
         return (StatusCode::MISDIRECTED_REQUEST, "Hôte inattendu").into_response();
     }
     if req.method() != Method::GET && req.method() != Method::HEAD {
-        let origin = req.headers().get(header::ORIGIN).and_then(|h| h.to_str().ok()).unwrap_or("");
-        if !origin.eq_ignore_ascii_case(public) {
+        let origin = req.headers().get(header::ORIGIN).and_then(|h| h.to_str().ok());
+        // Le connecteur est appelé de serveur à serveur, sans Origin ; son jeton n'est jamais envoyé tout seul
+        // par un navigateur, contrairement au cookie de session.
+        let connector = req.uri().path() == super::mcp::PATH && origin.is_none_or(|o| super::mcp::CLAUDE_ORIGINS.contains(&o));
+        if !connector && !origin.is_some_and(|o| o.eq_ignore_ascii_case(public)) {
             return (StatusCode::FORBIDDEN, "Origine non autorisée").into_response();
         }
     }
     next.run(req).await
 }
 
-/// En-têtes de sécurité communs (et pas de cache pour l'API).
+/// En-têtes de sécurité communs, et cache : aucun pour l'API et les pages (index.html cite les scripts de la version
+/// en place), permanent pour /assets, dont les noms changent avec le contenu.
 pub async fn security_headers(req: Request, next: Next) -> Response {
-    let is_api = req.uri().path().starts_with("/api/");
+    let is_api = req.uri().path().starts_with("/api/") || req.uri().path() == super::mcp::PATH;
+    let is_asset = req.uri().path().starts_with("/assets/");
     let mut res = next.run(req).await;
+    let found = res.status().is_success() || res.status() == StatusCode::NOT_MODIFIED;
     let h = res.headers_mut();
     let set = |h: &mut HeaderMap, k: &'static str, v: &'static str| {
         h.entry(k).or_insert(HeaderValue::from_static(v));
@@ -190,7 +196,10 @@ pub async fn security_headers(req: Request, next: Next) -> Response {
     set(h, "cross-origin-opener-policy", "same-origin");
     set(h, "permissions-policy", "camera=(), microphone=(), geolocation=(), payment=()");
     set(h, "x-robots-tag", "noindex, nofollow");
-    if is_api {
+    let is_page = h.get(header::CONTENT_TYPE).is_some_and(|t| t.as_bytes().starts_with(b"text/html"));
+    if is_asset && found {
+        set(h, "cache-control", "public, max-age=31536000, immutable");
+    } else if is_api || is_asset || is_page {
         set(h, "cache-control", "no-store");
     }
     res

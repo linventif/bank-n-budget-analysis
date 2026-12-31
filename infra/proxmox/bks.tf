@@ -36,11 +36,14 @@ variable "eb_app_id" {
 }
 
 variable "eb_private_key_file" {
-  description = "Chemin de la clé privée Enable Banking (.pem), hors du dépôt. Copiée dans le conteneur."
+  description = <<-EOT
+    Chemin de la clé privée Enable Banking (.pem), hors du dépôt. Copiée dans le conteneur. Null = garder celle qui
+    y est déjà (déploiement depuis une machine qui ne l'a pas) ; refusé s'il n'y en a pas.
+  EOT
   type        = string
 
   validation {
-    condition     = fileexists(var.eb_private_key_file) && strcontains(file(var.eb_private_key_file), "PRIVATE KEY-----")
+    condition     = var.eb_private_key_file == null ? true : fileexists(var.eb_private_key_file) && strcontains(file(var.eb_private_key_file), "PRIVATE KEY-----")
     error_message = "eb_private_key_file : fichier introuvable ou qui n'est pas une clé privée PEM."
   }
 }
@@ -70,6 +73,15 @@ variable "ai" {
     model    = string
   })
   default = null
+}
+
+variable "ai_claude" {
+  description = <<-EOT
+    Classement par l'abonnement Claude du propriétaire, quand `ai` est absent ou ne répond pas. Les libellés sont
+    alors envoyés à Anthropic. Demande une connexion unique dans le conteneur : bksctl claude-login.
+  EOT
+  type        = bool
+  default     = false
 }
 
 variable "market_fred_key" {
@@ -121,13 +133,14 @@ locals {
     "",
     "[ai]",
     var.ai == null ? "enabled = false" : "enabled  = true\nprovider = ${jsonencode(var.ai.provider)}\nurl      = ${jsonencode(var.ai.url)}\nmodel    = ${jsonencode(var.ai.model)}",
+    var.ai_claude ? "[ai.claude]\nenabled = true" : "",
     "",
     "[market]",
     var.market_fred_key == null ? "" : "fred_key = ${jsonencode(var.market_fred_key)}",
     var.market_alphavantage_key == null ? "" : "alphavantage_key = ${jsonencode(var.market_alphavantage_key)}",
   ])))
 
-  bks_private_key = sensitive(file(var.eb_private_key_file))
+  bks_private_key = var.eb_private_key_file == null ? null : sensitive(file(var.eb_private_key_file))
 
   # Lu par compose.proxmox.yml (ports) et par bksctl (filtre du port d'administration).
   bks_env = {

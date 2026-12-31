@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- "bks-dark" theme. The brand stays the same: it also colours the launcher icon. -->
+    <color name="background">#111110</color>
+    <color name="surface">#1A1A19</color>
+    <color name="ink">#F0EFEC</color>
+    <color name="muted">#A3A19A</color>
+    <color name="error">#F07070</color>
+</resources>

@@ -21,6 +21,7 @@ variables {
   cloudflare_tunnel_token = null
   env_file                = null
   image_tag               = "latest"
+  release_file            = null
   compose_profiles        = []
   generated_secrets       = {}
   required_env_keys       = []
@@ -36,6 +37,7 @@ variables {
   eb_consent_days         = 180
   eb_auto_sync_hours      = 8
   ai                      = null
+  ai_claude               = false
   market_fred_key         = null
   market_alphavantage_key = null
   admin_access            = true
@@ -66,6 +68,10 @@ run "config_renders" {
     error_message = "l'IA doit être désactivée explicitement (elle est active par défaut dans l'application)"
   }
   assert {
+    condition     = !strcontains(nonsensitive(local.bks_config), "[ai.claude]")
+    error_message = "l'abonnement Claude ne doit être activé que sur demande"
+  }
+  assert {
     condition     = !strcontains(nonsensitive(local.bks_config), "fred_key") && !strcontains(nonsensitive(local.bks_config), "alphavantage_key")
     error_message = "clés de marché absentes : ne rien écrire"
   }
@@ -81,6 +87,55 @@ run "config_renders" {
     condition     = strcontains(local.appctl, "APP=\"bks\"") && strcontains(local.appctl, "UPDATE_SERVICES=\"bks\"") && !strcontains(local.appctl, "__APP_NAME__")
     error_message = "appctl mal rendu"
   }
+}
+
+run "claude_without_local_ai" {
+  command = plan
+
+  variables {
+    ai_claude = true
+  }
+
+  assert {
+    condition     = strcontains(nonsensitive(local.bks_config), "[ai]\nenabled = false\n[ai.claude]\nenabled = true\n[market]")
+    error_message = "abonnement Claude non rendu"
+  }
+}
+
+run "ci_image_by_default" {
+  command = plan
+
+  assert {
+    condition     = length(terraform_data.release) == 0 && nonsensitive(local.env["IMAGE_TAG"]) == "latest" && strcontains(local.appctl, "UPDATE_SERVICES=\"bks\"")
+    error_message = "sans release_file : image de la CI, suivie par le minuteur"
+  }
+}
+
+run "direct_release" {
+  command = plan
+
+  variables {
+    release_file = "tests/fixtures/compose.yml"
+  }
+
+  assert {
+    condition     = length(terraform_data.release) == 1 && nonsensitive(local.env["IMAGE_TAG"]) == "local-${substr(filesha256("tests/fixtures/compose.yml"), 0, 12)}"
+    error_message = "release_file : l'image doit porter l'empreinte de l'archive"
+  }
+  assert {
+    condition     = strcontains(local.appctl, "UPDATE_SERVICES=\"\"")
+    error_message = "le minuteur ne doit pas remplacer une version envoyée directement par celle de la CI"
+  }
+}
+
+run "missing_release" {
+  command = plan
+
+  variables {
+    release_file = "tests/fixtures/absent.tar.gz"
+  }
+
+  expect_failures = [var.release_file]
 }
 
 run "ai_market_and_tunnel" {
@@ -133,6 +188,19 @@ run "bad_app_id_fails" {
   }
 
   expect_failures = [var.eb_app_id]
+}
+
+run "key_already_in_place" {
+  command = plan
+
+  variables {
+    eb_private_key_file = null
+  }
+
+  assert {
+    condition     = !contains(keys(nonsensitive(local.secrets)), "eb.pem") && terraform_data.deploy.triggers_replace.key == "in place"
+    error_message = "sans fichier de clé : ne pas toucher à celle du conteneur"
+  }
 }
 
 run "missing_key_file_fails" {

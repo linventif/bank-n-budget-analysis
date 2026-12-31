@@ -48,6 +48,91 @@ jobs:
       - run: terraform validate
       - run: terraform test # fournisseur Proxmox simulé : aucun nœud contacté
 
+  # The version of the app is the number of commits that touch android/: it only changes when that folder does.
+  # Actions are pinned to a commit here, because a tag can be moved and the result ends up on phones.
+  android:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: android
+    outputs:
+      code: ${{ steps.version.outputs.code }}
+      publish: ${{ steps.version.outputs.publish }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SIGNED: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+        run: |
+          code=$(git rev-list --count HEAD -- .)
+          publish=false
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF" = refs/heads/main ]; then
+            if [ "$SIGNED" != true ]; then
+              echo "::warning::No ANDROID_KEYSTORE_* secrets: the app is built but not published."
+            elif ! gh release view "android-v$code" >/dev/null 2>&1; then
+              publish=true
+            fi
+          fi
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
+      - env:
+          CODE: ${{ steps.version.outputs.code }}
+        run: ./gradlew :app:lintRelease :app:testDebugUnitTest :app:assembleRelease -PversionCode="$CODE"
+      - if: steps.version.outputs.publish == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: apk-unsigned
+          path: android/app/build/outputs/apk/release/app-release-unsigned.apk
+          if-no-files-found: error
+          retention-days: 1
+
+  # The signing key only meets Google's own tool: no library, plugin or script of the project runs in this job.
+  # Whoever holds this key can push an update to every phone.
+  android-release:
+    needs: [test, android]
+    if: needs.android.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      CODE: ${{ needs.android.outputs.code }}
+      # Same certificate as in src/android.rs: with another one, passkeys would fail without explanation.
+      CERT_SHA256: 8fde22375f0a604d071a69d8066363166c73a5c8aa02f550d2afc9ac41d0ef56
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: apk-unsigned
+      - name: Sign
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          printf %s "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/bks.jks"
+          tools=$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -1)
+          "$tools/apksigner" sign --ks "$RUNNER_TEMP/bks.jks" --ks-key-alias bks --ks-pass env:PASSWORD --key-pass env:PASSWORD \
+            --out bks.apk app-release-unsigned.apk
+          rm -f "$RUNNER_TEMP/bks.jks"
+          "$tools/apksigner" verify --print-certs bks.apk | tee certificate.txt
+          grep -q "SHA-256 digest: $CERT_SHA256" certificate.txt
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          printf '{"versionCode":%s,"versionName":"1.%s","sha256":"%s"}\n' \
+            "$CODE" "$CODE" "$(sha256sum bks.apk | cut -d' ' -f1)" | tee version.json
+          gh release create "android-v$CODE" bks.apk version.json --target "$GITHUB_SHA" --latest \
+            --title "bks for Android 1.$CODE" --notes "Phones that already have the app update themselves."
+
   # Image tout-en-un publiée sur GHCR à chaque push sur main : latest + sha-<commit>.
   # Le conteneur Proxmox la récupère tout seul (bks-update.timer).
   image:

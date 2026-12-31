@@ -3,12 +3,13 @@
 # Installed at /usr/local/bin/__APP_NAME__ctl by Terraform. Every command is idempotent.
 #
 #   __APP_NAME__ctl deploy [--auto-update true|false] [--interval 15min]
-#       Install Docker if missing, pull our images, `compose up -d`, wait for the one-shot service if any.
+#       Install Docker if missing, pull our images (or build bks from release.tar.gz), `compose up -d`.
 #   __APP_NAME__ctl update     Pull our images, redeploy only if one changed (run by the update timer).
 #   __APP_NAME__ctl status     docker compose ps
 #   __APP_NAME__ctl logs [svc] Follow logs (all services, or one).
 #   __APP_NAME__ctl compose …  Any other docker compose command against the stack (exec, restart, …).
 #   __APP_NAME__ctl import-db <file>  Replace the bks database with <file> (SQLite, taken with the backup API).
+#   __APP_NAME__ctl claude-login      Install Claude Code in the data volume if missing, then sign in (interactive).
 #   __APP_NAME__ctl admin-filter apply|remove|status  Firewall of the admin port (9890), see below.
 set -euo pipefail
 
@@ -220,6 +221,52 @@ cmd_import_db() {
   "${COMPOSE[@]}" logs --tail 20 bks
 }
 
+# Claude Code lives in the data volume, never in the public image: installed by the owner, from Anthropic,
+# with their own login. bks only runs it (see src/claude.rs).
+cmd_claude_login() {
+  # shellcheck disable=SC2016 # $HOME is the one of the bks user, inside the container
+  "${COMPOSE[@]}" exec bks bash -o pipefail -c '[ -x "$HOME/.local/bin/claude" ] || curl -fsSL https://claude.ai/install.sh | bash' ||
+    die "Claude Code installation failed"
+  # shellcheck disable=SC2016
+  "${COMPOSE[@]}" exec bks sh -c 'exec "$HOME/.local/bin/claude" auth login'
+}
+
+# Direct deployment (IMAGE_TAG=local-<hash>, see scripts/build.sh): assemble the image from the archive pushed by
+# Terraform. Same Dockerfile as the CI; the named contexts replace its two compilation stages.
+build_release() {
+  local tag ref dir want got
+  tag="$(env_value IMAGE_TAG)"
+  [[ "$tag" == local-* ]] || return 0
+  ref="$("${COMPOSE[@]}" config --images bks | head -n1)"
+  if docker image inspect "$ref" >/dev/null 2>&1; then return 0; fi
+  [[ "local-$(sha256sum "$STACK_DIR/release.tar.gz" | cut -c1-12)" == "$tag" ]] ||
+    die "release.tar.gz does not match $tag: terraform apply -replace='terraform_data.release[0]' -replace=terraform_data.deploy"
+  log "building $ref"
+  dir="$(mktemp -d)"
+  # -m: the archive has fixed dates. BuildKit only compares size and date with the files of the previous build, and
+  # would keep an old index.html (same size, other script names).
+  tar -xzmf "$STACK_DIR/release.tar.gz" -C "$dir"
+  mkdir "$dir/empty"
+  docker buildx build --load --progress plain -t "$ref" -f "$dir/Dockerfile" \
+    --build-context "server=$dir/server" --build-context "web=$dir/web" "$dir/empty" || { rm -rf "$dir"; die "image build failed"; }
+  want="$(cat "$dir/server/src/target/release/bks" "$dir/web/web/dist/index.html" | sha256sum)"
+  got="$(docker run --rm --network none --entrypoint cat "$ref" /usr/local/bin/bks /app/web/dist/index.html | sha256sum)"
+  rm -rf "$dir"
+  if [[ "$want" != "$got" ]]; then
+    docker image rm "$ref" >/dev/null || true
+    die "the image does not contain the files of release.tar.gz, the running version is kept"
+  fi
+}
+
+# Local builds other than the running one.
+prune_releases() {
+  local ref img
+  ref="$("${COMPOSE[@]}" config --images bks | head -n1)"
+  for img in $(docker image ls --format '{{.Repository}}:{{.Tag}}' "${ref%:*}" | grep ':local-' || true); do
+    [[ "$img" == "$ref" ]] || docker image rm "$img" >/dev/null || true
+  done
+}
+
 cmd_deploy() {
   local auto_update="true" interval="15min"
   while [[ $# -gt 0 ]]; do
@@ -246,10 +293,13 @@ cmd_deploy() {
     "${COMPOSE[@]}" pull --quiet "${services[@]}"
   fi
 
+  build_release
+
   # Other images are pulled by `up` only if missing (default pull policy).
   log "starting stack"
   "${COMPOSE[@]}" up -d --remove-orphans
   wait_for_oneshot
+  prune_releases
   "${COMPOSE[@]}" ps
 }
 
@@ -284,8 +334,9 @@ main() {
     logs) "${COMPOSE[@]}" logs -f --tail 100 "$@" ;;
     compose) "${COMPOSE[@]}" "$@" ;;
     import-db) cmd_import_db "$@" ;;
+    claude-login) cmd_claude_login ;;
     admin-filter) cmd_admin_filter "$@" ;;
-    *) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; [[ -z "$cmd" ]] || exit 1 ;;
+    *) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; [[ -z "$cmd" ]] || exit 1 ;;
   esac
 }
 

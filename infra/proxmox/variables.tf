@@ -219,6 +219,20 @@ variable "image_tag" {
   default     = "latest"
 }
 
+variable "release_file" {
+  description = <<-EOT
+    Archive built on this machine by scripts/build.sh, relative to this directory. When set, the CT assembles its
+    image from it instead of pulling the CI's: image_tag is ignored and the update timer leaves the app alone.
+  EOT
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.release_file == null ? true : fileexists("${path.module}/${var.release_file}")
+    error_message = "release_file not found: run scripts/build.sh first."
+  }
+}
+
 variable "wait_service" {
   description = "One-shot service (e.g. migrations) the deploy waits for and requires to exit 0. Null = none."
   type        = string

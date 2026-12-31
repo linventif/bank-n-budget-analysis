@@ -29,6 +29,7 @@ pub struct Market {
 #[derive(Debug, Deserialize, Clone)]
 #[serde(default)]
 pub struct Ai {
+    /// Serveur local. Indépendant de `claude.enabled`.
     pub enabled: bool,
     /// "vllm" (API compatible OpenAI) ou "ollama".
     pub provider: String,
@@ -44,6 +45,38 @@ pub struct Ai {
     pub num_ctx: u32,
     pub timeout_secs: u64,
     pub disable_thinking: bool,
+    /// Relais par l'abonnement Claude quand le serveur local est absent ou éteint.
+    pub claude: Claude,
+}
+
+/// Classement par Claude, via le programme officiel `claude` (Claude Code) connecté au compte du propriétaire.
+/// Désactivé par défaut : les libellés envoyés quittent la machine (Anthropic).
+#[derive(Debug, Deserialize, Clone)]
+#[serde(default)]
+pub struct Claude {
+    pub enabled: bool,
+    pub command: PathBuf,
+    /// Alias (« opus », « sonnet », « haiku ») ou nom complet.
+    pub model: String,
+    /// low | medium | high | xhigh | max
+    pub effort: String,
+    /// Nombre de marchands envoyés par requête.
+    pub batch_size: usize,
+    /// Processus `claude` simultanés (quelques centaines de Mo chacun).
+    pub concurrency: usize,
+}
+
+impl Default for Claude {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            command: "~/.local/bin/claude".into(),
+            model: "opus".into(),
+            effort: "low".into(),
+            batch_size: 40,
+            concurrency: 1,
+        }
+    }
 }
 
 impl Default for Ai {
@@ -59,6 +92,7 @@ impl Default for Ai {
             num_ctx: 8192,
             timeout_secs: 600,
             disable_thinking: true,
+            claude: Claude::default(),
         }
     }
 }
@@ -159,6 +193,10 @@ impl Config {
         cfg.server.database = expand_home(&cfg.server.database);
         cfg.server.web_dir = expand_home(&cfg.server.web_dir);
         cfg.ai.url = cfg.ai.url.trim_end_matches('/').to_string();
+        cfg.ai.claude.command = expand_home(&cfg.ai.claude.command);
+        if !["low", "medium", "high", "xhigh", "max"].contains(&cfg.ai.claude.effort.as_str()) {
+            bail!("ai.claude.effort invalide (low, medium, high, xhigh ou max)");
+        }
         if let Some(eb) = cfg.enable_banking.as_mut() {
             eb.private_key = expand_home(&eb.private_key);
             for c in eb.countries.iter_mut() {

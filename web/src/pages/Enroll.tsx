@@ -1,6 +1,7 @@
 import { useNavigate } from "@solidjs/router";
 import { createSignal, Show } from "solid-js";
 import { Ico, Spinner } from "../components/ui";
+import { APK_URL, isAndroid, isNativeApp, openInApp } from "../native";
 import { store } from "../store";
 import { deviceLabel, registerPasskey, webauthnError, webauthnSupported } from "../webauthn";
 import { AuthShell } from "./Login";
@@ -72,6 +73,19 @@ export default function Enroll() {
           <p role="alert" class="text-error mt-3 flex items-start gap-1.5 text-sm">
             <Ico icon="lucide:circle-alert" class="mt-0.5" /> {error()}
           </p>
+        </Show>
+        <Show when={token && isAndroid && !isNativeApp}>
+          <div class="border-base-200 mt-5 border-t pt-4">
+            <a class="btn btn-block" href={openInApp(location.href)}>
+              <Ico icon="lucide:smartphone" /> Ouvrir dans l'appli
+            </a>
+            <p class="text-muted mt-2 text-center text-xs">
+              Pas encore l'appli ?{" "}
+              <a class="link" href={APK_URL}>
+                La télécharger
+              </a>
+            </p>
+          </div>
         </Show>
         <p class="text-muted mt-5 text-xs">Le lien est à usage unique et expire 10 minutes après sa création.</p>
       </Show>

@@ -40,7 +40,7 @@ export function CategoryPicker(props: {
         kind,
         items: store
           .categories()
-          .filter((c) => c.kind === kind && (!q || norm(c.name).includes(q) || norm(c.description).includes(q))),
+          .filter((c) => c.kind === kind && (!q || [c, store.categoryById().get(c.parent_id ?? -1)].some((x) => x && norm(`${x.name} ${x.description}`).includes(q)))),
       }))
       .filter((g) => g.items.length > 0);
   });
@@ -164,7 +164,7 @@ export function CategoryPicker(props: {
                             aria-selected={c.id === props.value}
                             class={`flex cursor-pointer items-center gap-2.5 rounded-lg px-2 py-1.5 text-sm ${
                               idx() === active() ? "bg-base-200" : ""
-                            }`}
+                            } ${c.parent_id != null ? "pl-7" : ""}`}
                             onPointerEnter={() => setActive(idx())}
                             onClick={() => choose(c)}
                           >

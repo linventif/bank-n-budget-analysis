@@ -1,9 +1,12 @@
 import { A, useLocation } from "@solidjs/router";
 import { createSignal, For, Show, type JSX } from "solid-js";
-import { api } from "../api";
+import { api, type Status } from "../api";
 import { percent, relative } from "../format";
 import { errorText, store } from "../store";
+import { isNativeApp } from "../native";
 import { AiProgress } from "./AiProgress";
+import { AppSettings } from "./AppSettings";
+import { InstallApp } from "./InstallApp";
 import { Ico, Spinner } from "./ui";
 
 const NAV = [
@@ -76,6 +79,9 @@ export function Layout(props: { children?: JSX.Element }) {
             <AiPill />
             <SyncButton />
             <ThemeSwitch />
+            <Show when={isNativeApp} fallback={<InstallApp />}>
+              <AppSettings />
+            </Show>
             <Show when={store.me() && !store.me()!.local}>
               <button class="btn btn-ghost btn-sm w-full justify-start" onClick={() => store.logout()}>
                 <Ico icon="lucide:log-out" /> Se déconnecter
@@ -86,6 +92,17 @@ export function Layout(props: { children?: JSX.Element }) {
       </div>
     </div>
   );
+}
+
+function aiState(ai: Status["ai"] | undefined): string {
+  // État pas encore reçu : ne pas annoncer une panne.
+  if (!ai) return "vérification…";
+  const { health, progress } = ai;
+  if (progress.running) return `${progress.done}/${progress.total} marchands`;
+  if (!ai.enabled || !health) return "désactivée";
+  if (health.model_installed) return health.model;
+  if (health.provider === "claude") return health.reachable ? "non connecté" : "non installé";
+  return health.reachable ? "modèle non servi" : `${health.provider === "ollama" ? "Ollama" : "vLLM"} arrêté`;
 }
 
 function AiPill() {
@@ -107,16 +124,10 @@ function AiPill() {
       <div class="min-w-0 flex-1">
         <div class="flex items-center gap-1.5 font-medium">
           <Ico icon="lucide:sparkles" class="text-xs" />
-          IA locale
+          {s()?.ai.health?.provider === "claude" ? "IA · abonnement Claude" : s()?.ai.health ? "IA locale" : "IA"}
         </div>
         <div class="text-muted truncate text-xs">
-          {s()?.ai.progress.running
-            ? `${s()!.ai.progress.done}/${s()!.ai.progress.total} marchands`
-            : s()?.ai.health?.model_installed
-              ? s()!.ai.health!.model
-              : s()?.ai.health?.reachable
-                ? "modèle non servi"
-                : `${s()?.ai.health?.provider === "ollama" ? "Ollama" : "vLLM"} arrêté`}
+          {aiState(s()?.ai)}
         </div>
       </div>
       <Show when={s()?.ai.progress.running && s()!.ai.progress.total > 0}>

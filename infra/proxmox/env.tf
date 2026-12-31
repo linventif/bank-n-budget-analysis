@@ -24,7 +24,7 @@ locals {
 
   # Keys driven by Terraform variables: they always win.
   deployment_env = merge(local.bks_env, {
-    IMAGE_TAG        = var.image_tag
+    IMAGE_TAG        = local.release_hash == null ? var.image_tag : "local-${substr(local.release_hash, 0, 12)}"
     COMPOSE_PROFILES = join(",", concat(var.compose_profiles, var.cloudflare_tunnel_token == null ? [] : ["tunnel"]))
   })
 

@@ -61,6 +61,9 @@ impl ApiError {
     pub(crate) fn bad(msg: impl Into<String>) -> Self {
         Self { status: StatusCode::BAD_REQUEST, message: msg.into() }
     }
+    pub(super) fn message(&self) -> &str {
+        &self.message
+    }
     pub(crate) fn not_found(msg: impl Into<String>) -> Self {
         Self { status: StatusCode::NOT_FOUND, message: msg.into() }
     }
@@ -84,9 +87,9 @@ pub(crate) type ApiResult<T> = Result<Json<T>, ApiError>;
 
 // ---------- Mois ----------
 
-type Ym = (i32, u32);
+pub(super) type Ym = (i32, u32);
 
-fn ym(s: &str) -> Option<Ym> {
+pub(super) fn ym(s: &str) -> Option<Ym> {
     let (y, m) = s.get(..7)?.split_once('-')?;
     let (y, m) = (y.parse().ok()?, m.parse().ok()?);
     (1..=12).contains(&m).then_some((y, m))
@@ -118,17 +121,10 @@ fn mask_iban(iban: &str) -> String {
 
 async fn status(State(app): State<Arc<AppState>>) -> ApiResult<Value> {
     let health = match app.ai.as_ref() {
-        Some(ai) => Some(ai.health().await),
+        Some(ai) => ai.health().await,
         None => None,
     };
     let conn = app.db.lock().unwrap();
-    let (transactions, uncategorized, to_review): (i64, i64, i64) = conn.query_row(
-        "SELECT COUNT(*), COUNT(*) FILTER (WHERE category_id IS NULL),
-                COUNT(*) FILTER (WHERE category_source = 'ai' AND category_confidence < 0.6)
-         FROM ledger",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-    )?;
     Ok(Json(json!({
         "syncing": app.syncing.load(Ordering::SeqCst),
         "last_sync_message": app.last_sync_message.lock().unwrap().clone(),
@@ -138,8 +134,19 @@ async fn status(State(app): State<Arc<AppState>>) -> ApiResult<Value> {
             "health": health,
             "progress": app.ai_progress.lock().unwrap().clone(),
         },
-        "counts": { "transactions": transactions, "uncategorized": uncategorized, "to_review": to_review },
+        "counts": counts(&conn)?,
     })))
+}
+
+/// Opérations suivies, sans catégorie, et classements de l'IA à vérifier.
+pub(super) fn counts(conn: &Connection) -> rusqlite::Result<Value> {
+    conn.query_row(
+        "SELECT COUNT(*), COUNT(*) FILTER (WHERE category_id IS NULL),
+                COUNT(*) FILTER (WHERE category_source = 'ai' AND category_confidence < 0.6)
+         FROM ledger",
+        [],
+        |r| Ok(json!({ "transactions": r.get::<_, i64>(0)?, "uncategorized": r.get::<_, i64>(1)?, "to_review": r.get::<_, i64>(2)? })),
+    )
 }
 
 // ---------- Comptes ----------
@@ -153,7 +160,7 @@ const PENDING_SQL: &str = "CASE WHEN a.balance_type IN ('CLBD', 'ITBD', 'OPBD') 
     ELSE 0 END";
 
 #[derive(Serialize)]
-struct Account {
+pub(super) struct Account {
     id: String,
     bank: String,
     name: Option<String>,
@@ -176,7 +183,7 @@ struct Account {
     cash_account_type: Option<String>,
 }
 
-async fn accounts(State(app): State<Arc<AppState>>) -> ApiResult<Vec<Account>> {
+pub(super) async fn accounts(State(app): State<Arc<AppState>>) -> ApiResult<Vec<Account>> {
     let conn = app.db.lock().unwrap();
     let now = db::now();
     let rows = conn
@@ -221,7 +228,7 @@ async fn accounts(State(app): State<Arc<AppState>>) -> ApiResult<Vec<Account>> {
 // ---------- Résumé mensuel ----------
 
 #[derive(Deserialize)]
-struct MonthQuery {
+pub(super) struct MonthQuery {
     month: Option<String>,
 }
 
@@ -246,6 +253,42 @@ struct CatAmount {
     prev_cents: i64,
     avg_cents: i64,
     budget_cents: Option<i64>,
+    /// Sous-catégories, déjà comptées dans les montants ci-dessus.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    children: Vec<CatAmount>,
+}
+
+impl CatAmount {
+    fn empty(category_id: Option<i64>) -> Self {
+        Self { category_id, amount_cents: 0, count: 0, prev_cents: 0, avg_cents: 0, budget_cents: None, children: vec![] }
+    }
+}
+
+/// Range chaque sous-catégorie sous sa catégorie principale : `add` ajoute ses montants au total et la garde en détail.
+fn nest<T>(rows: Vec<T>, parents: &HashMap<i64, i64>, id: fn(&T) -> Option<i64>, empty: impl Fn(i64) -> T, add: fn(&mut T, T)) -> Vec<T> {
+    let parent = |r: &T| id(r).and_then(|c| parents.get(&c).copied());
+    let (children, mut out): (Vec<T>, Vec<T>) = rows.into_iter().partition(|r| parent(r).is_some());
+    for c in children {
+        let Some(p) = parent(&c) else { continue };
+        let i = out.iter().position(|r| id(r) == Some(p)).unwrap_or_else(|| {
+            out.push(empty(p));
+            out.len() - 1
+        });
+        add(&mut out[i], c);
+    }
+    out
+}
+
+fn nest_amounts(rows: Vec<CatAmount>, parents: &HashMap<i64, i64>) -> Vec<CatAmount> {
+    let mut out = nest(rows, parents, |r| r.category_id, |id| CatAmount::empty(Some(id)), |p, c| {
+        p.amount_cents += c.amount_cents;
+        p.count += c.count;
+        p.prev_cents += c.prev_cents;
+        p.avg_cents += c.avg_cents;
+        p.children.push(c);
+    });
+    out.sort_by(|a, b| b.amount_cents.cmp(&a.amount_cents).then(b.avg_cents.cmp(&a.avg_cents)));
+    out
 }
 
 #[derive(Serialize)]
@@ -258,7 +301,7 @@ struct MerchantSpend {
 }
 
 #[derive(Serialize, Default)]
-struct Summary {
+pub(super) struct Summary {
     month: Option<String>,
     months: Vec<String>,
     is_current_month: bool,
@@ -302,7 +345,7 @@ fn first_full_month(conn: &Connection) -> rusqlite::Result<Option<Ym>> {
     }))
 }
 
-async fn summary(State(app): State<Arc<AppState>>, Query(q): Query<MonthQuery>) -> ApiResult<Summary> {
+pub(super) async fn summary(State(app): State<Arc<AppState>>, Query(q): Query<MonthQuery>) -> ApiResult<Summary> {
     let conn = app.db.lock().unwrap();
     Ok(Json(summarize(&conn, q.month, today())?))
 }
@@ -385,13 +428,14 @@ fn summarize(conn: &Connection, requested_month: Option<String>, t: chrono::Naiv
                 prev_cents: by_month.get(&fmt_ym(add_months(sel, -1))).copied().unwrap_or(0),
                 avg_cents: refs.iter().map(|m| by_month.get(&fmt_ym(*m)).copied().unwrap_or(0)).sum::<i64>() / n,
                 budget_cents: None,
+                children: vec![],
             })
             .collect();
         out.sort_by(|a, b| b.amount_cents.cmp(&a.amount_cents).then(b.avg_cents.cmp(&a.avg_cents)));
         Ok(out)
     };
     let mut by_category = by_kind("expense", -1)?;
-    let income_by_category = by_kind("income", 1)?.into_iter().filter(|c| c.amount_cents != 0).collect();
+    let income: Vec<CatAmount> = by_kind("income", 1)?.into_iter().filter(|c| c.amount_cents != 0).collect();
 
     // Budgets (y compris les catégories budgétées sans dépense ce mois-ci).
     let budgets: HashMap<i64, i64> = conn
@@ -403,17 +447,13 @@ fn summarize(conn: &Connection, requested_month: Option<String>, t: chrono::Naiv
     }
     for (id, b) in &budgets {
         if !by_category.iter().any(|c| c.category_id == Some(*id)) {
-            by_category.push(CatAmount {
-                category_id: Some(*id),
-                amount_cents: 0,
-                count: 0,
-                prev_cents: 0,
-                avg_cents: 0,
-                budget_cents: Some(*b),
-            });
+            by_category.push(CatAmount { budget_cents: Some(*b), ..CatAmount::empty(Some(*id)) });
         }
     }
     by_category.retain(|c| c.amount_cents != 0 || c.avg_cents != 0 || c.budget_cents.is_some());
+    let parents = db::category_parents(conn)?;
+    let by_category = nest_amounts(by_category, &parents);
+    let income_by_category = nest_amounts(income, &parents);
 
     // Dépenses cumulées jour par jour : mois choisi vs moyenne des mois de référence.
     let mut daily: HashMap<String, Vec<i64>> = HashMap::new();
@@ -502,7 +542,7 @@ fn summarize(conn: &Connection, requested_month: Option<String>, t: chrono::Naiv
 // ---------- Tendances ----------
 
 #[derive(Deserialize)]
-struct TrendQuery {
+pub(super) struct TrendQuery {
     months: Option<i32>,
 }
 
@@ -512,9 +552,12 @@ struct TrendRow {
     values: Vec<i64>,
     total: i64,
     average: i64,
+    /// Sous-catégories, déjà comptées dans la ligne.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    children: Vec<TrendRow>,
 }
 
-async fn trends(State(app): State<Arc<AppState>>, Query(q): Query<TrendQuery>) -> ApiResult<Value> {
+pub(super) async fn trends(State(app): State<Arc<AppState>>, Query(q): Query<TrendQuery>) -> ApiResult<Value> {
     let conn = app.db.lock().unwrap();
     let months = months_available(&conn)?;
     let (Some(first), Some(last)) = (months.first().and_then(|m| ym(m)), months.last().and_then(|m| ym(m))) else {
@@ -549,17 +592,24 @@ async fn trends(State(app): State<Arc<AppState>>, Query(q): Query<TrendQuery>) -
         .into_iter()
         .map(|(category_id, values)| {
             let total: i64 = values.iter().sum();
-            TrendRow { category_id, average: total / values.len().max(1) as i64, total, values }
+            TrendRow { category_id, average: total / values.len().max(1) as i64, total, values, children: vec![] }
         })
         .filter(|r| r.total != 0)
         .collect();
+    let empty = |id| TrendRow { category_id: Some(id), values: vec![0; labels.len()], total: 0, average: 0, children: vec![] };
+    out = nest(out, &db::category_parents(&conn)?, |r| r.category_id, empty, |p, c| {
+        p.values.iter_mut().zip(&c.values).for_each(|(a, b)| *a += b);
+        p.total += c.total;
+        p.average = p.total / p.values.len().max(1) as i64;
+        p.children.push(c);
+    });
     out.sort_by(|a, b| b.total.cmp(&a.total));
     Ok(Json(json!({ "months": labels, "rows": out, "expenses": expenses, "income": income })))
 }
 
 // ---------- Paiements récurrents ----------
 
-async fn recurring(State(app): State<Arc<AppState>>) -> ApiResult<Value> {
+pub(super) async fn recurring(State(app): State<Arc<AppState>>) -> ApiResult<Value> {
     let items = crate::budget::detect_recurring(&app.db.lock().unwrap())?;
     let monthly = |kind: &str, fixed: Option<bool>| -> i64 {
         items
@@ -621,7 +671,7 @@ async fn delete_manual_recurring(State(app): State<Arc<AppState>>, Path(id): Pat
 // ---------- Opérations ----------
 
 #[derive(Deserialize)]
-struct TxQuery {
+pub(super) struct TxQuery {
     month: Option<String>,
     category: Option<String>,
     account: Option<String>,
@@ -657,7 +707,7 @@ struct Tx {
     excluded: bool,
 }
 
-async fn transactions(State(app): State<Arc<AppState>>, Query(q): Query<TxQuery>) -> ApiResult<Value> {
+pub(super) async fn transactions(State(app): State<Arc<AppState>>, Query(q): Query<TxQuery>) -> ApiResult<Value> {
     let mut wh: Vec<String> = vec!["1 = 1".into()];
     let mut ps: Vec<Sql> = Vec::new();
     if let Some(m) = q.month.as_deref().filter(|m| ym(m).is_some()) {
@@ -668,8 +718,9 @@ async fn transactions(State(app): State<Arc<AppState>>, Query(q): Query<TxQuery>
         Some("none") => wh.push("l.category_id IS NULL".into()),
         Some(c) => {
             let id: i64 = c.parse().map_err(|_| ApiError::bad("catégorie invalide"))?;
-            wh.push("l.category_id = ?".into());
-            ps.push(Sql::Integer(id));
+            // Une catégorie principale montre aussi les opérations de ses sous-catégories.
+            wh.push("l.category_id IN (SELECT id FROM categories WHERE id = ? OR parent_id = ?)".into());
+            ps.extend([Sql::Integer(id), Sql::Integer(id)]);
         }
         None => {}
     }
@@ -693,7 +744,7 @@ async fn transactions(State(app): State<Arc<AppState>>, Query(q): Query<TxQuery>
                   AND CASE WHEN bl.kind IN ('income', 'salary') THEN l.amount_cents > 0 ELSE l.amount_cents < 0 END
                   AND CASE WHEN trim(COALESCE(bl.match, '')) <> ''
                            THEN instr(upper(l.label || ' ' || COALESCE(l.counterparty, '') || ' ' || COALESCE(l.merchant, '')), upper(bl.match)) > 0
-                           ELSE bl.category_id IS NOT NULL AND bl.category_id = l.category_id END)"
+                           ELSE bl.category_id IN (l.category_id, (SELECT parent_id FROM categories WHERE id = l.category_id)) END)"
                 .into(),
         );
     }
@@ -765,7 +816,7 @@ async fn transactions(State(app): State<Arc<AppState>>, Query(q): Query<TxQuery>
 }
 
 #[derive(Deserialize)]
-struct TxUpdate {
+pub(super) struct TxUpdate {
     /// Absent = inchangée, null = retour au classement automatique.
     #[serde(default, deserialize_with = "nullable")]
     category_id: Option<Option<i64>>,
@@ -773,7 +824,7 @@ struct TxUpdate {
     excluded: Option<bool>,
 }
 
-async fn update_transaction(
+pub(super) async fn update_transaction(
     State(app): State<Arc<AppState>>,
     Path(id): Path<i64>,
     Json(body): Json<TxUpdate>,
@@ -826,7 +877,7 @@ fn ensure_category(conn: &Connection, id: i64) -> Result<(), ApiError> {
 // ---------- Catégories ----------
 
 #[derive(Serialize)]
-struct Category {
+pub(super) struct Category {
     id: i64,
     name: String,
     icon: String,
@@ -837,15 +888,20 @@ struct Category {
     role: Option<String>,
     tx_count: i64,
     nature: Option<String>,
+    /// Catégorie principale (null = c'en est une).
+    parent_id: Option<i64>,
 }
 
-async fn list_categories(State(app): State<Arc<AppState>>) -> ApiResult<Vec<Category>> {
+pub(super) async fn list_categories(State(app): State<Arc<AppState>>) -> ApiResult<Vec<Category>> {
     let conn = app.db.lock().unwrap();
     let rows = conn
         .prepare(
             "SELECT c.id, c.name, c.icon, c.kind, c.description, c.budget_cents, c.position, c.role,
-                    (SELECT COUNT(*) FROM ledger l WHERE l.category_id = c.id), c.nature
-             FROM categories c ORDER BY CASE c.kind WHEN 'expense' THEN 0 WHEN 'income' THEN 1 ELSE 2 END, c.position, c.name",
+                    (SELECT COUNT(*) FROM ledger l WHERE l.category_id = c.id), c.nature, c.parent_id
+             FROM categories c LEFT JOIN categories p ON p.id = c.parent_id
+             -- Chaque catégorie principale, suivie de ses sous-catégories.
+             ORDER BY CASE c.kind WHEN 'expense' THEN 0 WHEN 'income' THEN 1 ELSE 2 END,
+                      COALESCE(p.position, c.position), COALESCE(p.name, c.name), p.id IS NOT NULL, c.position, c.name",
         )?
         .query_map([], |r| {
             Ok(Category {
@@ -859,6 +915,7 @@ async fn list_categories(State(app): State<Arc<AppState>>) -> ApiResult<Vec<Cate
                 role: r.get(7)?,
                 tx_count: r.get(8)?,
                 nature: r.get(9)?,
+                parent_id: r.get(10)?,
             })
         })?
         .collect::<Result<_, _>>()?;
@@ -866,7 +923,7 @@ async fn list_categories(State(app): State<Arc<AppState>>) -> ApiResult<Vec<Cate
 }
 
 #[derive(Deserialize)]
-struct CategoryInput {
+pub(super) struct CategoryInput {
     name: Option<String>,
     icon: Option<String>,
     kind: Option<String>,
@@ -877,6 +934,30 @@ struct CategoryInput {
     /// Absent = inchangé, null = non définie.
     #[serde(default, deserialize_with = "nullable_str")]
     nature: Option<Option<String>>,
+    /// Absent = inchangé, null = catégorie principale.
+    #[serde(default, deserialize_with = "nullable")]
+    parent_id: Option<Option<i64>>,
+}
+
+/// Un seul niveau de sous-catégories, du même type que la catégorie principale. `id` : None à la création.
+fn check_parent(conn: &Connection, id: Option<i64>, kind: &str, parent: Option<i64>) -> Result<(), ApiError> {
+    let children: Option<String> =
+        conn.query_row("SELECT kind FROM categories WHERE parent_id = ?1 LIMIT 1", [id], |r| r.get(0)).optional()?;
+    if children.as_deref().is_some_and(|k| k != kind) {
+        return Err(ApiError::bad("cette catégorie a des sous-catégories d'un autre type"));
+    }
+    let Some(parent) = parent else { return Ok(()) };
+    let (parent_kind, grandparent): (String, Option<i64>) = conn
+        .query_row("SELECT kind, parent_id FROM categories WHERE id = ?1", [parent], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?
+        .ok_or_else(|| ApiError::bad("catégorie principale inconnue"))?;
+    if id == Some(parent) || grandparent.is_some() || children.is_some() {
+        return Err(ApiError::bad("un seul niveau de sous-catégories est possible"));
+    }
+    if parent_kind != kind {
+        return Err(ApiError::bad("une sous-catégorie doit avoir le même type que sa catégorie principale"));
+    }
+    Ok(())
 }
 
 fn nullable_str<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<String>>, D::Error> {
@@ -909,17 +990,18 @@ fn validate_category(name: Option<&str>, icon: Option<&str>, kind: Option<&str>)
     Ok(())
 }
 
-async fn create_category(State(app): State<Arc<AppState>>, Json(b): Json<CategoryInput>) -> ApiResult<Value> {
+pub(super) async fn create_category(State(app): State<Arc<AppState>>, Json(b): Json<CategoryInput>) -> ApiResult<Value> {
     let (Some(name), Some(kind)) = (b.name.as_deref(), b.kind.as_deref()) else {
         return Err(ApiError::bad("nom et type requis"));
     };
     let icon = b.icon.as_deref().unwrap_or("lucide:tag");
     validate_category(Some(name), Some(icon), Some(kind))?;
     let conn = app.db.lock().unwrap();
+    check_parent(&conn, None, kind, b.parent_id.flatten())?;
     let res = conn.execute(
-        "INSERT INTO categories (name, icon, kind, description, budget_cents, position)
-         VALUES (?1, ?2, ?3, ?4, ?5, (SELECT COALESCE(MAX(position), 0) + 1 FROM categories))",
-        params![name.trim(), icon, kind, b.description.as_deref().unwrap_or("").trim(), b.budget_cents.flatten()],
+        "INSERT INTO categories (name, icon, kind, description, budget_cents, position, parent_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, (SELECT COALESCE(MAX(position), 0) + 1 FROM categories), ?6)",
+        params![name.trim(), icon, kind, b.description.as_deref().unwrap_or("").trim(), b.budget_cents.flatten(), b.parent_id.flatten()],
     );
     match res {
         Ok(_) => Ok(Json(json!({ "id": conn.last_insert_rowid() }))),
@@ -930,7 +1012,7 @@ async fn create_category(State(app): State<Arc<AppState>>, Json(b): Json<Categor
     }
 }
 
-async fn update_category(
+pub(super) async fn update_category(
     State(app): State<Arc<AppState>>,
     Path(id): Path<i64>,
     Json(b): Json<CategoryInput>,
@@ -943,6 +1025,11 @@ async fn update_category(
     }
     let conn = app.db.lock().unwrap();
     ensure_category(&conn, id)?;
+    if b.kind.is_some() || b.parent_id.is_some() {
+        let (kind, parent): (String, Option<i64>) =
+            conn.query_row("SELECT kind, parent_id FROM categories WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        check_parent(&conn, Some(id), b.kind.as_deref().unwrap_or(&kind), b.parent_id.unwrap_or(parent))?;
+    }
     if let Some(n) = &b.nature {
         conn.execute("UPDATE categories SET nature = ?1 WHERE id = ?2", params![n, id])?;
     }
@@ -950,7 +1037,8 @@ async fn update_category(
         "UPDATE categories SET
             name = COALESCE(?1, name), icon = COALESCE(?2, icon), kind = COALESCE(?3, kind),
             description = COALESCE(?4, description),
-            budget_cents = CASE WHEN ?5 THEN ?6 ELSE budget_cents END
+            budget_cents = CASE WHEN ?5 THEN ?6 ELSE budget_cents END,
+            parent_id = CASE WHEN ?8 THEN ?9 ELSE parent_id END
          WHERE id = ?7",
         params![
             b.name.as_deref().map(str::trim),
@@ -959,7 +1047,9 @@ async fn update_category(
             b.description.as_deref().map(str::trim),
             b.budget_cents.is_some(),
             b.budget_cents.flatten().filter(|v| *v > 0),
-            id
+            id,
+            b.parent_id.is_some(),
+            b.parent_id.flatten()
         ],
     );
     match res {
@@ -986,7 +1076,7 @@ async fn delete_category(State(app): State<Arc<AppState>>, Path(id): Path<i64>) 
 
 // ---------- Règles ----------
 
-async fn list_rules(State(app): State<Arc<AppState>>) -> ApiResult<Value> {
+pub(super) async fn list_rules(State(app): State<Arc<AppState>>) -> ApiResult<Value> {
     let conn = app.db.lock().unwrap();
     let rules: Vec<Value> = conn
         .prepare(
@@ -1015,7 +1105,7 @@ struct RuleInput {
     category_id: i64,
 }
 
-fn clean_pattern(p: &str) -> Result<String, ApiError> {
+pub(super) fn clean_pattern(p: &str) -> Result<String, ApiError> {
     let pattern = p.split_whitespace().collect::<Vec<_>>().join(" ");
     if pattern.chars().count() < 2 || pattern.len() > 80 {
         return Err(ApiError::bad("motif trop court ou trop long"));
@@ -1036,13 +1126,13 @@ async fn create_rule(State(app): State<Arc<AppState>>, Json(b): Json<RuleInput>)
 }
 
 #[derive(Deserialize)]
-struct RulesInput {
+pub(super) struct RulesInput {
     patterns: Vec<String>,
     category_id: i64,
 }
 
 /// Plusieurs motifs vers une même catégorie (suggestion acceptée), appliqués en une fois.
-async fn create_rules(State(app): State<Arc<AppState>>, Json(b): Json<RulesInput>) -> ApiResult<Value> {
+pub(super) async fn create_rules(State(app): State<Arc<AppState>>, Json(b): Json<RulesInput>) -> ApiResult<Value> {
     let patterns: Vec<String> = b.patterns.iter().map(|p| clean_pattern(p)).collect::<Result<_, _>>()?;
     if patterns.is_empty() || patterns.len() > 20 {
         return Err(ApiError::bad("de 1 à 20 motifs"));
@@ -1070,7 +1160,7 @@ async fn create_rules(State(app): State<Arc<AppState>>, Json(b): Json<RulesInput
     Ok(Json(json!({ "ok": true, "stats": stats })))
 }
 
-async fn rule_suggestions(State(app): State<Arc<AppState>>) -> ApiResult<Value> {
+pub(super) async fn rule_suggestions(State(app): State<Arc<AppState>>) -> ApiResult<Value> {
     let conn = app.db.lock().unwrap();
     let items = suggest::suggestions(&conn)?;
     let dismissed = suggest::dismissed(&conn)?.len();
@@ -1096,7 +1186,7 @@ async fn reset_suggestions(State(app): State<Arc<AppState>>) -> ApiResult<Value>
     Ok(Json(json!({ "ok": true })))
 }
 
-async fn delete_rule(State(app): State<Arc<AppState>>, Path(id): Path<i64>) -> ApiResult<Value> {
+pub(super) async fn delete_rule(State(app): State<Arc<AppState>>, Path(id): Path<i64>) -> ApiResult<Value> {
     let mut conn = app.db.lock().unwrap();
     if conn.execute("DELETE FROM rules WHERE id = ?1", [id])? == 0 {
         return Err(ApiError::not_found("règle inconnue"));
@@ -1107,7 +1197,7 @@ async fn delete_rule(State(app): State<Arc<AppState>>, Path(id): Path<i64>) -> A
 
 // ---------- Actions ----------
 
-async fn start_sync(State(app): State<Arc<AppState>>) -> ApiResult<Value> {
+pub(super) async fn start_sync(State(app): State<Arc<AppState>>) -> ApiResult<Value> {
     let already = app.syncing.load(Ordering::SeqCst);
     sync::spawn(app);
     Ok(Json(json!({ "started": !already })))

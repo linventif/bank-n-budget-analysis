@@ -50,7 +50,7 @@ const sourceHelp: Record<Source, string> = {
   rule: "Appliquée par une de tes règles",
   memory: "Même marchand qu'une opération que tu as classée",
   transfer: "Virement entre tes comptes, détecté automatiquement",
-  ai: "Proposée par le modèle local",
+  ai: "Proposée par l'IA",
 };
 
 export function SourceBadge(props: { source: Source | null; confidence: number | null }) {

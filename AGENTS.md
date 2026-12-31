@@ -30,11 +30,19 @@
 - Pour lancer l'application en développement, utiliser `BKS_CONFIG=dev/config.toml` et la base `dev/bank.db`, conformément au README. Pour le frontend, utiliser `BKS_API=http://127.0.0.1:19890`.
 - Pour copier une base SQLite en cours d'utilisation, employer l'API de sauvegarde SQLite ; ne pas utiliser une simple copie du fichier `.db`.
 
+## Application Android
+
+- Lire `docs/android.md`. Vérifications, depuis `android/` : `./gradlew :app:lintDebug :app:testDebugUnitTest :app:assembleDebug`.
+- L'identifiant `io.github.linventif.bks` et la clé de signature ne changent jamais : les téléphones ne pourraient plus se mettre à jour. L'empreinte du certificat est à trois endroits : `src/android.rs`, `.github/workflows/ci.yml` et la clé elle-même.
+- L'APK est public : aucune adresse de serveur n'y est écrite, elle est saisie au premier lancement.
+- Un serveur doit être déployé avec `/.well-known/assetlinks.json` avant que l'appli puisse s'y connecter.
+
 ## Déploiement Terraform
 
 - Commencer par `terraform fmt -check -recursive`, `terraform validate` et `terraform test` depuis `infra/proxmox/`. Les tests Terraform existants utilisent un fournisseur Proxmox simulé et ne doivent pas modifier l'infrastructure.
 - Avant de publier, exécuter les vérifications du README (`cargo test`, `cargo clippy`, puis `pnpm build` dans `web/`).
-- Publier l'image via la CI sur `main` et vérifier que le job `image` réussit et que l'image GHCR est récupérable sans authentification avant de lancer le déploiement.
+- Le déploiement se fait directement depuis cette machine, sans GitHub ni CI (choix du propriétaire, 27 décembre 2026) : `scripts/build.sh`, puis Terraform avec `release_file` dans `terraform.tfvars`. `scripts/deploy.sh` enchaîne les deux. Une courte coupure est acceptée.
+- Sans `release_file` seulement : publier l'image via la CI sur `main` et vérifier que le job `image` réussit et que l'image GHCR est récupérable sans authentification avant de lancer le déploiement.
 - Générer un plan sauvegardé avec `terraform plan -input=false -out=tfplan`, puis le relire. Le premier déploiement doit uniquement créer les ressources de bks. N'exécuter `terraform apply tfplan` qu'après cette revue et conformément à l'autorisation de déploiement donnée dans la conversation.
 - Conserver `protection = true`. Ne pas lancer de destruction, désactiver cette protection ou accepter un remplacement de conteneur pour contourner un problème.
 - Conserver l'instance locale et son tunnel pendant les vérifications du nouveau conteneur. La migration de la base et la bascule du domaine suivent les étapes distinctes de `docs/deployment/proxmox.md`.
