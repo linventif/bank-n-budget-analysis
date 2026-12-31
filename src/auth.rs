@@ -74,6 +74,7 @@ impl Auth {
         let webauthn = WebauthnBuilder::new(&rp_id, &origin)
             .map_err(wa)?
             .rp_name("bks")
+            .append_allowed_origin(&crate::android::webauthn_origin())
             .timeout(Duration::from_secs(120))
             .build()
             .map_err(wa)?;

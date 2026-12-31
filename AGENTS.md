@@ -30,6 +30,13 @@
 - Pour lancer l'application en développement, utiliser `BKS_CONFIG=dev/config.toml` et la base `dev/bank.db`, conformément au README. Pour le frontend, utiliser `BKS_API=http://127.0.0.1:19890`.
 - Pour copier une base SQLite en cours d'utilisation, employer l'API de sauvegarde SQLite ; ne pas utiliser une simple copie du fichier `.db`.
 
+## Application Android
+
+- Lire `docs/android.md`. Vérifications, depuis `android/` : `./gradlew :app:lintDebug :app:testDebugUnitTest :app:assembleDebug`.
+- L'identifiant `io.github.linventif.bks` et la clé de signature ne changent jamais : les téléphones ne pourraient plus se mettre à jour. L'empreinte du certificat est à trois endroits : `src/android.rs`, `.github/workflows/ci.yml` et la clé elle-même.
+- L'APK est public : aucune adresse de serveur n'y est écrite, elle est saisie au premier lancement.
+- Un serveur doit être déployé avec `/.well-known/assetlinks.json` avant que l'appli puisse s'y connecter.
+
 ## Déploiement Terraform
 
 - Commencer par `terraform fmt -check -recursive`, `terraform validate` et `terraform test` depuis `infra/proxmox/`. Les tests Terraform existants utilisent un fournisseur Proxmox simulé et ne doivent pas modifier l'infrastructure.

@@ -111,6 +111,7 @@ export function deviceLabel(ua: string | null | undefined) {
             : /Linux/.test(ua)
               ? "Linux"
               : "Appareil";
+  if (/BksApp\//.test(ua)) return `${os} · appli bks`;
   const browser = /Edg\//.test(ua)
     ? "Edge"
     : /Firefox\//.test(ua)

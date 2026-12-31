@@ -3,7 +3,9 @@ import { createSignal, For, Show, type JSX } from "solid-js";
 import { api, type Status } from "../api";
 import { percent, relative } from "../format";
 import { errorText, store } from "../store";
+import { isNativeApp } from "../native";
 import { AiProgress } from "./AiProgress";
+import { AppSettings } from "./AppSettings";
 import { InstallApp } from "./InstallApp";
 import { Ico, Spinner } from "./ui";
 
@@ -77,7 +79,9 @@ export function Layout(props: { children?: JSX.Element }) {
             <AiPill />
             <SyncButton />
             <ThemeSwitch />
-            <InstallApp />
+            <Show when={isNativeApp} fallback={<InstallApp />}>
+              <AppSettings />
+            </Show>
             <Show when={store.me() && !store.me()!.local}>
               <button class="btn btn-ghost btn-sm w-full justify-start" onClick={() => store.logout()}>
                 <Ico icon="lucide:log-out" /> Se déconnecter

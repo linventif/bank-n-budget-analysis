@@ -2,6 +2,7 @@
 
 import { createMemo, createResource, createRoot, createSignal, onCleanup } from "solid-js";
 import { api, setUnauthorizedHandler, type Category, type Me, type Status } from "./api";
+import { paintBars } from "./native";
 
 export type Toast = { id: number; kind: "info" | "success" | "error"; text: string; action?: { label: string; run: () => void } };
 
@@ -65,6 +66,16 @@ export const store = createRoot(() => {
   poll();
   onCleanup(() => window.clearTimeout(timer));
 
+  // The Android app and installed pages stay open for days: coming back after a while shows fresh data.
+  let hiddenAt = Date.now();
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") hiddenAt = Date.now();
+    else if (Date.now() - hiddenAt > 60_000 && signedIn()) {
+      bump();
+      poll();
+    }
+  });
+
   // --- Notifications ---
   const [toasts, setToasts] = createSignal<Toast[]>([]);
   let nextId = 1;
@@ -95,7 +106,9 @@ export const store = createRoot(() => {
     // Barre système du téléphone : même couleur que l'en-tête.
     const bar = getComputedStyle(root).getPropertyValue("--color-base-100").trim();
     document.querySelector('meta[name="theme-color"]')?.setAttribute("content", bar);
+    paintBars();
   };
+  paintBars();
   media.addEventListener("change", apply);
   const setTheme = (t: Theme) => {
     setThemeSignal(t);

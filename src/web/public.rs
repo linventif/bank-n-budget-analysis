@@ -5,10 +5,10 @@
 
 use super::html::{esc, page};
 use super::{AppError, HandlerResult, auth_api, mcp};
-use crate::{AppState, auth, db, sync};
+use crate::{AppState, android, auth, db, sync};
 use axum::{Router, middleware};
 use axum::extract::{Query, State};
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use serde::Deserialize;
@@ -28,7 +28,10 @@ pub fn router(state: Arc<AppState>) -> Router {
             .nest("/auth", auth_api::public_router())
             .merge(data)
             .fallback(super::api::api_not_found);
-        let app = base.nest("/api", api).merge(mcp::public_router(&state));
+        let app = base
+            .nest("/api", api)
+            .merge(mcp::public_router(&state))
+            .route("/.well-known/assetlinks.json", get(android::asset_links));
         super::local::with_spa(app, &state)
     } else {
         base.route("/", get(home))
@@ -125,7 +128,7 @@ struct CallbackQuery {
 
 /// Retour de la banque après autorisation. Le `state` (usage unique, 1 h) prouve que
 /// l'autorisation a été lancée depuis le tableau de bord local.
-async fn callback(State(app): State<Arc<AppState>>, Query(q): Query<CallbackQuery>) -> HandlerResult<Response> {
+async fn callback(State(app): State<Arc<AppState>>, headers: HeaderMap, Query(q): Query<CallbackQuery>) -> HandlerResult<Response> {
     let bad = |msg: &str| (StatusCode::BAD_REQUEST, page("Requête invalide", &format!("<h1>Requête invalide</h1><p>{}</p>", esc(msg)))).into_response();
 
     let Some(state) = q.state.as_deref() else { return Ok(bad("Paramètre state manquant.")) };
@@ -141,7 +144,7 @@ async fn callback(State(app): State<Arc<AppState>>, Query(q): Query<CallbackQuer
             esc(&aspsp),
             esc(err),
             esc(desc),
-            back_link(&app)
+            back_link(&app, &headers)
         );
         return Ok((StatusCode::BAD_REQUEST, page("Autorisation refusée", &body)).into_response());
     }
@@ -169,16 +172,18 @@ async fn callback(State(app): State<Arc<AppState>>, Query(q): Query<CallbackQuer
          <p>La synchronisation a démarré.</p>{}",
         esc(&session.aspsp.name),
         esc(session.access.valid_until.get(..10).unwrap_or(&session.access.valid_until)),
-        back_link(&app)
+        back_link(&app, &headers)
     );
     Ok(page("Banque connectée", &body).into_response())
 }
 
-fn back_link(app: &AppState) -> String {
-    let public = if app.cfg.server.public_dashboard {
-        "<a href=\"/\">Retour au tableau de bord</a> · ".to_string()
-    } else {
-        String::new()
+fn back_link(app: &AppState, headers: &HeaderMap) -> String {
+    // The bank answers in the browser, even when the Android app started the connection.
+    let android = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).is_some_and(|ua| ua.contains("Android"));
+    let public = match (app.cfg.server.public_dashboard, android) {
+        (true, true) => format!("<a href=\"{}\">Ouvrir l'appli bks</a> · <a href=\"/\">Continuer ici</a> · ", android::open_link()),
+        (true, false) => "<a href=\"/\">Retour au tableau de bord</a> · ".to_string(),
+        (false, _) => String::new(),
     };
     format!(
         "<p>{public}<a href=\"http://localhost:{0}/\">Tableau de bord local (localhost:{0})</a></p>",

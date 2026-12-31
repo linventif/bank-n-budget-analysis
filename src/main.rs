@@ -1,4 +1,5 @@
 mod ai;
+mod android;
 mod auth;
 mod budget;
 mod categorize;

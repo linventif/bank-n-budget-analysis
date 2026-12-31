@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/offline"
+    style="@style/Screen"
+    android:fillViewport="true">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:gravity="center"
+        android:orientation="vertical"
+        android:padding="28dp">
+
+        <ImageView
+            style="@style/Logo"
+            android:contentDescription="@null"
+            android:src="@drawable/ic_wallet" />
+
+        <TextView
+            style="@style/Title"
+            android:text="@string/offline_title" />
+
+        <TextView
+            style="@style/Body"
+            android:text="@string/offline_text" />
+
+        <Button
+            android:id="@+id/retry"
+            style="@style/Primary"
+            android:text="@string/retry" />
+
+        <Button
+            android:id="@+id/offline_server"
+            style="@style/Quiet"
+            android:text="@string/change_server" />
+    </LinearLayout>
+</ScrollView>

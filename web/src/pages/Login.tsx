@@ -1,5 +1,6 @@
 import { createSignal, Show } from "solid-js";
 import { Ico, Spinner } from "../components/ui";
+import { callNative, isNativeApp } from "../native";
 import { store } from "../store";
 import { loginWithPasskey, webauthnError, webauthnSupported } from "../webauthn";
 
@@ -45,9 +46,17 @@ export default function Login() {
       <div class="border-base-200 text-muted mt-6 border-t pt-4 text-xs leading-relaxed">
         <p class="mb-1 font-medium">Nouvel appareil ?</p>
         Sur l'ordinateur qui héberge bks, ouvre <code>localhost:9890</code> → <span class="text-ink-2">Appareils</span> →{" "}
-        <span class="text-ink-2">Ajouter un appareil</span>, puis scanne le QR code. Depuis un ordinateur sans passkey, tu peux aussi
-        te connecter avec ton téléphone : le navigateur te le proposera.
+        <span class="text-ink-2">Ajouter un appareil</span>, puis scanne le QR code
+        <Show when={isNativeApp} fallback=". Depuis un ordinateur sans passkey, tu peux aussi te connecter avec ton téléphone : le navigateur te le proposera.">
+          {" "}
+          avec l'appareil photo et choisis «&nbsp;Ouvrir dans l'appli&nbsp;».
+        </Show>
       </div>
+      <Show when={isNativeApp}>
+        <button type="button" class="btn btn-ghost btn-sm btn-block mt-3" onClick={() => void callNative("server.change")}>
+          Changer de serveur ({location.host})
+        </button>
+      </Show>
     </AuthShell>
   );
 }

@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:icon="@drawable/shortcut_operations"
+        android:shortcutId="operations"
+        android:shortcutShortLabel="@string/shortcut_operations">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:data="bks://open?path=/operations"
+            android:targetClass="io.github.linventif.bks.MainActivity"
+            android:targetPackage="io.github.linventif.bks" />
+    </shortcut>
+    <shortcut
+        android:icon="@drawable/shortcut_budget"
+        android:shortcutId="budget"
+        android:shortcutShortLabel="@string/shortcut_budget">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:data="bks://open?path=/budget"
+            android:targetClass="io.github.linventif.bks.MainActivity"
+            android:targetPackage="io.github.linventif.bks" />
+    </shortcut>
+    <shortcut
+        android:icon="@drawable/shortcut_calendar"
+        android:shortcutId="calendar"
+        android:shortcutShortLabel="@string/shortcut_calendar">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:data="bks://open?path=/calendrier"
+            android:targetClass="io.github.linventif.bks.MainActivity"
+            android:targetPackage="io.github.linventif.bks" />
+    </shortcut>
+</shortcuts>

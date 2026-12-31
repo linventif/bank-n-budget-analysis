@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 anyhow = "1.0.104"
 axum = "0.8.9"
+base64 = "0.22.1"
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std", "serde"] }
 futures = { version = "0.3.34", default-features = false, features = ["std", "async-await"] }
 getrandom = "0.4.3"
@@ -26,4 +27,5 @@ uuid = { version = "1.29.2", features = ["v4"] }
 webauthn-rs = "0.5.5"
 
 [dev-dependencies]
+openssl = "0.10"
 tower = { version = "0.5", features = ["util"] }

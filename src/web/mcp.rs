@@ -824,6 +824,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn android_association_on_the_public_side_only() {
+        let app = app();
+        let path = "/.well-known/assetlinks.json";
+        let (status, links) = send(&app, PUBLIC, &[], "GET", path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(links[0]["target"]["package_name"], "io.github.linventif.bks");
+        assert_eq!(links[0]["target"]["sha256_cert_fingerprints"][0].as_str().unwrap().len(), 95);
+        let (status, _) = send(&app, LOCAL, &[], "GET", path, Value::Null).await;
+        assert_ne!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
     async fn acces_public_par_jeton_seulement() {
         let app = app();
         let list = rpc("tools/list", json!({}));

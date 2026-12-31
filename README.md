@@ -35,6 +35,19 @@ l'adresse publique, **derrière une connexion par passkey uniquement** (WebAuthn
   envoyé au serveur avec la page. La gestion des appareils n'existe que sur l'interface locale.
 - Pour couper l'accès distant au tableau de bord et au connecteur : `server.public_dashboard = false`.
 
+## Application Android
+
+Un APK affiche ce même site et y ajoute le verrouillage par empreinte ou code, des raccourcis et la mise à jour
+automatique. Il demande l'adresse du serveur au premier lancement.
+
+1. Télécharger [bks.apk](https://github.com/linventif/bank-n-budget-analysis/releases/latest/download/bks.apk) sur le
+   téléphone et l'installer.
+2. Indiquer l'adresse du serveur (`bks.example.com`), puis se connecter avec la passkey du téléphone. Sans passkey :
+   scanner le QR code de la page **Appareils**, puis « Ouvrir dans l'appli ».
+
+La CI construit, signe et publie l'APK à chaque changement du dossier `android/` sur `main`. Détails, développement et
+clé de signature : [docs/android.md](docs/android.md).
+
 ## Mise en route
 
 ```bash
@@ -134,6 +147,7 @@ Vérifications avant de commiter :
 ```bash
 cargo test && cargo clippy
 (cd web && pnpm build)       # tsc --noEmit puis build de production
+(cd android && ./gradlew :app:lintDebug :app:testDebugUnitTest :app:assembleDebug)   # JDK 21 et SDK Android
 ```
 
 En production, le serveur sert `web/dist` : après une modification du frontend, refaire

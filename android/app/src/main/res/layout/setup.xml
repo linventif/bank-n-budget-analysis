@@ -1,0 +1,73 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
+    android:id="@+id/setup"
+    style="@style/Screen"
+    android:fillViewport="true">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:gravity="center"
+        android:orientation="vertical"
+        android:padding="28dp">
+
+        <ImageView
+            style="@style/Logo"
+            android:contentDescription="@null"
+            android:src="@drawable/ic_wallet" />
+
+        <TextView
+            style="@style/Title"
+            android:text="@string/setup_title" />
+
+        <TextView
+            style="@style/Body"
+            android:text="@string/setup_text" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="28dp"
+            android:layout_marginBottom="6dp"
+            android:labelFor="@+id/address"
+            android:text="@string/setup_label"
+            android:textColor="@color/ink"
+            android:textSize="14sp" />
+
+        <EditText
+            android:id="@id/address"
+            android:layout_width="match_parent"
+            android:layout_height="52dp"
+            android:background="@drawable/field"
+            android:hint="@string/setup_hint"
+            tools:ignore="LabelFor"
+            android:imeOptions="actionGo"
+            android:importantForAutofill="no"
+            android:inputType="textUri"
+            android:paddingHorizontal="16dp"
+            android:textColor="@color/ink"
+            android:textColorHint="@color/muted"
+            android:textSize="16sp" />
+
+        <TextView
+            android:id="@+id/setup_error"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:accessibilityLiveRegion="polite"
+            android:textColor="@color/error"
+            android:textSize="14sp"
+            android:visibility="gone" />
+
+        <Button
+            android:id="@+id/setup_go"
+            style="@style/Primary"
+            android:text="@string/setup_go" />
+
+        <Button
+            android:id="@+id/setup_cancel"
+            style="@style/Quiet"
+            android:text="@string/cancel" />
+    </LinearLayout>
+</ScrollView>
